@@ -1,0 +1,43 @@
+[project]
+name = "answer-lineage"
+version = "0.1.0"
+description = "A gate between AI agents and a SQL warehouse that returns every answer with the judgment calls it rests on."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "databricks-sdk>=0.170",
+    "databricks-sql-connector>=4.9",
+    "mcp>=2.3",
+    "pydantic>=2.12",
+    "sqlglot>=30",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.39",
+    "pytest>=9",
+    "ruff>=0.14",
+]
+
+[tool.uv]
+package = false
+no-build = true
+exclude-newer = "7 days"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.basedpyright]
+pythonVersion = "3.14"
+include = ["src", "tests"]
+extraPaths = ["src"]
+typeCheckingMode = "standard"

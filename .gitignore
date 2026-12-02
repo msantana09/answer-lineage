@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv
+.pytest_cache/
+.ruff_cache/
+
+# Local settings and secrets: hosts, tokens and the secret's location live here
+.env
+.env.*
+!.env.template
+
+# Receipts hold the questions people asked; they stay out of the repository
+receipts/
+
+# Editor and tool state
+.artifacts/
+.DS_Store

@@ -1,0 +1,56 @@
+# answer-lineage
+
+AI agents increasingly write the SQL behind the answers people act on. Each query carries judgment
+calls: which code means "death", which of five date columns counts as "when", whether a join
+counts reports or devices. A reviewer reading the answer never sees them, and reading every query
+does not scale.
+
+answer-lineage is a gate between agents and a SQL warehouse. The agent still writes its own SQL;
+the gate reads it, never writes it for the agent, and returns every answer with a **receipt**:
+each filter, join, date choice and counting choice the query made, and what backs each one, or
+"nothing on record" when the agent guessed.
+
+## How it works
+
+- **The gate** is an [MCP](https://modelcontextprotocol.io) server and holds the only warehouse
+  login. Agents get two tools: look up what is known about a table, column or code value, and run
+  a query.
+- **The statement check** parses each query before it runs and refuses anything that is not one
+  read query over the tables it serves.
+- **Calls** are pulled from the parsed query, never from its text and never by a model.
+- **The ledger** records what is known about each column and code value, and how it is known. A
+  call is backed when the ledger covers it.
+- **The receipt** lists the calls, their backing, and for date choices what the answer would have
+  been with the other date columns.
+
+## The first dataset
+
+FDA medical device problem reports ([MAUDE bulk files](https://www.fda.gov/medical-devices/medical-device-reporting-mdr-how-report-medical-device-problems/mdr-data-files)),
+current-year files, loaded into Databricks exactly as published. The field reference that explains
+the codes is held back from the gate, so the receipts show what an agent assumes on its own, and
+the guesses can be scored against it afterwards.
+
+## Status
+
+Phase 1 is under construction. What exists today is the statement check; the gate, ledger and
+receipts come next. Nothing here runs against a warehouse yet.
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `src/answer_lineage/` | The gate's code |
+| `tests/` | Tests |
+| `.env.template` | The settings the gate reads at start |
+
+## Development
+
+Python 3.14, managed with [uv](https://docs.astral.sh/uv/) from the committed `uv.lock`, which
+resolves to published wheels only:
+
+```sh
+uv sync --frozen
+uv run pytest
+uv run ruff check
+uv run basedpyright
+```
