@@ -14,10 +14,11 @@ from typing import Literal, get_args
 
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
-from sqlglot.errors import OptimizeError, ParseError, TokenError
+from sqlglot.errors import OptimizeError
+from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
-from sqlglot.tokenizer_core import TokenType
+from sqlglot.tokenizer_core import Token, TokenType
 
 DIALECT = "databricks"
 
@@ -61,8 +62,9 @@ class Call:
 
     `columns` are the source columns it rests on, as `table.COLUMN`, sorted. `sql` is the
     fragment regenerated from the tree in the Databricks dialect, with every column that is a
-    source column passed through unchanged written as `table.COLUMN`. The other fields belong to
-    one kind each.
+    source column passed through unchanged written as `table.COLUMN`, except where the query's
+    own qualifier is needed to read it: a self-join's two sides, or a subquery's own sources. The
+    other fields belong to one kind each.
     """
 
     kind: CallKind
@@ -124,20 +126,10 @@ _STATEMENT_NODES: tuple[type[exp.Expr], ...] = (
     exp.Into,  # SELECT ... INTO a table
 )
 
-# The functions a query may call, matched by exact node class so that nothing is allowed by
-# inheritance. sqlglot models AND, OR, CASE and EXISTS as function nodes too. Where the class
-# name differs from the SQL name, the comment gives the SQL names that parse to it.
-_ALLOWED_FUNCTIONS: frozenset[type[exp.Func]] = frozenset(
+# The aggregates a query may call, matched by exact node class. Where the class name differs
+# from the SQL name, the comment gives the SQL names that parse to it.
+_AGGREGATES: frozenset[type[exp.Func]] = frozenset(
     {
-        # Connectives and conditionals
-        exp.And,
-        exp.Or,
-        exp.Case,
-        exp.If,  # if, iff, and each WHEN of a CASE
-        exp.Coalesce,  # coalesce, nvl
-        exp.Nullif,
-        exp.Exists,  # EXISTS (subquery), exists(array, lambda)
-        # Aggregates
         exp.Count,
         exp.CountIf,
         exp.Sum,
@@ -155,6 +147,32 @@ _ALLOWED_FUNCTIONS: frozenset[type[exp.Func]] = frozenset(
         exp.First,
         exp.Last,
         exp.AnyValue,
+    }
+)
+
+# Clauses that wrap an aggregate and change what it computes, each holding it as `this`.
+_AGGREGATE_WRAPPERS: tuple[type[exp.Expr], ...] = (
+    exp.Filter,  # FILTER (WHERE ...)
+    exp.WithinGroup,  # WITHIN GROUP (ORDER BY ...)
+    exp.IgnoreNulls,  # IGNORE NULLS, and first(x, true)
+    exp.RespectNulls,
+    exp.Window,  # OVER (...)
+)
+
+# The functions a query may call, matched by exact node class so that nothing is allowed by
+# inheritance. sqlglot models AND, OR, CASE and EXISTS as function nodes too. Where the class
+# name differs from the SQL name, the comment gives the SQL names that parse to it.
+_ALLOWED_FUNCTIONS: frozenset[type[exp.Func]] = frozenset(
+    {
+        # Connectives and conditionals
+        exp.And,
+        exp.Or,
+        exp.Case,
+        exp.If,  # if, iff, and each WHEN of a CASE
+        exp.Coalesce,  # coalesce, nvl
+        exp.Nullif,
+        exp.Exists,  # EXISTS (subquery), exists(array, lambda)
+        *_AGGREGATES,
         # Window functions
         exp.RowNumber,
         exp.Rank,
@@ -199,7 +217,8 @@ _ALLOWED_FUNCTIONS: frozenset[type[exp.Func]] = frozenset(
         exp.WeekOfYear,
         exp.TimestampTrunc,  # date_trunc
         exp.DateDiff,  # datediff
-        exp.TsOrDsAdd,  # date_add, date_sub
+        exp.TsOrDsAdd,  # date_add(date, n), date_sub
+        exp.TimestampAdd,  # date_add(unit, n, date), dateadd, timestampadd
         exp.AddMonths,
         exp.MonthsBetween,
         exp.LastDay,
@@ -244,16 +263,32 @@ def check_statement(sql: str, schema: Schema) -> exp.Query:
     try:
         tokens = dialect.tokenize(sql)
         statements = [s for s in dialect.parser().parse(tokens, sql) if s is not None]
-    except (ParseError, TokenError) as error:
+    except Exception as error:
+        # Besides ParseError and TokenError, sqlglot raises IndexError on some malformed calls,
+        # e.g. map(1), and RecursionError on deep nesting.
         raise Refused(f"the SQL does not parse: {error}") from error
     if len(statements) != 1:
         raise Refused(f"send exactly one statement; this has {len(statements)}")
     tree = statements[0]
     if not isinstance(tree, exp.Select | exp.SetOperation):
         raise Refused(f"only a SELECT is allowed, not {tree.key.upper()}")
+    try:
+        _check_query(tree, tokens, schema)
+        # The tree must also regenerate as the executed SQL, which recurses deeper than parsing.
+        executed_sql(tree, schema)
+    except RecursionError as error:
+        raise Refused("the query is nested too deeply to check; flatten its subqueries") from error
+    return tree
+
+
+def _check_query(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
+    """Raise `Refused` unless a parsed SELECT reads only served tables, as one read query."""
     for node in tree.walk():
         if isinstance(node, _STATEMENT_NODES):
             raise Refused(f"{node.key.upper()} is not allowed inside a query")
+        if isinstance(node, exp.QueryTransform):
+            raise Refused("TRANSFORM ... USING runs an external script; it is not allowed")
+    _check_cte_names(tree)
     try:
         tables = _schema_table_references(tree)
     except OptimizeError as error:
@@ -262,15 +297,7 @@ def check_statement(sql: str, schema: Schema) -> exp.Query:
         _served_table(table, schema)
     _check_sources(tree)
     _check_functions(tree)
-    # A comma join and CROSS JOIN parse to the same node, so the written keyword is read from
-    # the tokens.
-    if any(
-        a.token_type == TokenType.CROSS and b.token_type == TokenType.JOIN
-        for a, b in pairwise(tokens)
-    ):
-        raise Refused("CROSS JOIN is not allowed; join on a key with JOIN ... ON")
-    _check_joins(tree, schema)
-    return tree
+    _check_joins(tree, tokens, schema)
 
 
 def executed_sql(tree: exp.Query, schema: Schema) -> str:
@@ -290,7 +317,8 @@ def extract_calls(tree: exp.Query, schema: Schema, profile: Profile) -> Extracti
     before the query that reads it.
     """
     try:
-        qualified = _qualify(tree, schema)
+        # Types tell a value computed from a date column apart from a count or other number.
+        qualified = annotate_types(_qualify(tree, schema), dialect=DIALECT)
         scopes = traverse_scope(qualified)
     except OptimizeError:
         return Extraction(calls=(), not_extracted=(tree.sql(dialect=DIALECT, comments=False),))
@@ -364,13 +392,38 @@ def _check_functions(tree: exp.Query) -> None:
             raise Refused(f"function {name} is not allowed")
 
 
-def _check_joins(tree: exp.Query, schema: Schema) -> None:
+def _check_cte_names(tree: exp.Query) -> None:
+    """Refuse a CTE name defined twice, in any WITH.
+
+    The Databricks generator moves every nested WITH up into the statement's own, so the
+    executed SQL would hold both definitions in one WITH.
+    """
+    seen: set[str] = set()
+    for cte in tree.find_all(exp.CTE):
+        name = cte.alias_or_name.lower()
+        if name in seen:
+            raise Refused(f"the CTE name {name} is defined twice; give each CTE its own name")
+        seen.add(name)
+
+
+def _check_joins(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
     """Refuse a join that pairs every row with every row."""
+    # A comma join and CROSS JOIN parse to the same node, so the written keyword is read from
+    # the tokens.
+    if any(
+        a.token_type == TokenType.CROSS and b.token_type == TokenType.JOIN
+        for a, b in pairwise(tokens)
+    ):
+        raise Refused("CROSS JOIN is not allowed; join on a key with JOIN ... ON")
     comma_joins = False
     for join in tree.find_all(exp.Join):
         on = join.args.get("on")
         if isinstance(on, exp.Boolean) and on.this is True:
-            raise Refused(f"the join to {join.this.sql(dialect=DIALECT)} has no condition; add ON")
+            # A JOIN without ON parses to ON TRUE.
+            raise Refused(
+                f"the join to {join.this.sql(dialect=DIALECT)} has no key condition; "
+                "join with ON <column> = <column>"
+            )
         comma_joins = comma_joins or _is_comma_join(join)
     if not comma_joins:
         return
@@ -383,7 +436,7 @@ def _check_joins(tree: exp.Query, schema: Schema) -> None:
             if _is_comma_join(join) and not _comma_join_links(scope, join):
                 raise Refused(
                     f"the comma join to {join.this.sql(dialect=DIALECT)} needs a WHERE equality "
-                    "between its columns and another table's"
+                    "between its columns and those of a table before it in FROM"
                 )
 
 
@@ -393,28 +446,53 @@ def _is_comma_join(join: exp.Join) -> bool:
 
 
 def _comma_join_links(scope: Scope, join: exp.Join) -> list[exp.EQ]:
-    """The WHERE equalities that join a comma-joined source to another source of its scope."""
-    joined = join.this.alias_or_name
-    others = {name for name, _ in scope.references} - {joined}
-    where = scope.expression.args.get("where")
+    """The WHERE equalities between a comma-joined source and the sources before it in FROM.
+
+    Each equality belongs to the later of its two sources, so it links one join only.
+    """
+    select = scope.expression
+    where = select.args.get("where")
     if where is None:
         return []
+    before: set[str] = set()
+    for source in _written_sources(select):
+        if source is join.this:
+            break
+        before.add(source.alias_or_name)
+    joined = join.this.alias_or_name
     links: list[exp.EQ] = []
     for predicate in _conjuncts(where.this):
         if isinstance(predicate, exp.EQ):
             left, right = predicate.this, predicate.expression
             if isinstance(left, exp.Column) and isinstance(right, exp.Column):
-                if {left.table, right.table} & {joined} and {left.table, right.table} & others:
+                tables = {left.table, right.table}
+                if joined in tables and tables & before:
                     links.append(predicate)
     return links
 
 
+def _written_sources(select: exp.Expr) -> list[exp.Expr]:
+    """The tables and derived tables a query reads, in the order written, in parentheses too."""
+    clauses = [select.args["from_"], *(select.args.get("joins") or [])]
+    return [
+        node
+        for clause in clauses
+        for node in clause.dfs(prune=lambda node: isinstance(node, exp.Select | exp.SetOperation))
+        if isinstance(node, exp.Table | exp.Subquery) and node.alias_or_name
+    ]
+
+
 def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
-    """A condition split at each AND; an OR stays whole."""
-    condition = condition.unnest()
-    if isinstance(condition, exp.And):
-        return [*_conjuncts(condition.this), *_conjuncts(condition.expression)]
-    return [condition]
+    """A condition split at each AND, inside parentheses too; an OR stays whole."""
+    conjuncts: list[exp.Expr] = []
+    pending = [condition]
+    while pending:
+        node = pending.pop().unnest()
+        if isinstance(node, exp.And):
+            pending += [node.expression, node.this]
+        else:
+            conjuncts.append(node)
+    return conjuncts
 
 
 def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
@@ -462,7 +540,7 @@ def _date_fragment(column: exp.Column) -> exp.Expr | None:
     """The expression that handles a date column at this reference, if any.
 
     The column itself when it is grouped, sorted or partitioned on; the comparison when it is
-    compared as written; otherwise the outermost chain of functions around it.
+    compared as written; otherwise the outermost chain of functions and subscripts around it.
     """
     parent = column.parent
     if isinstance(parent, exp.Group | exp.Ordered):
@@ -472,9 +550,20 @@ def _date_fragment(column: exp.Column) -> exp.Expr | None:
     if isinstance(parent, _COMPARISONS):
         return parent
     node: exp.Expr = column
-    while isinstance(node.parent, exp.Func) and not isinstance(node.parent, exp.Connector):
+    while isinstance(node.parent, exp.Func | exp.Bracket) and not isinstance(
+        node.parent, exp.Connector
+    ):
         node = node.parent
     return None if node is column else node
+
+
+def _may_hold_a_date(column: exp.Column) -> bool:
+    """Whether a column computed from a date column can still hold date text or a date.
+
+    It cannot when sqlglot types its value as a number or a boolean, as for a count of dates.
+    """
+    kind = column.type
+    return kind is None or not kind.is_type(*exp.DataType.NUMERIC_TYPES, exp.DataType.Type.BOOLEAN)
 
 
 class _Extractor:
@@ -534,17 +623,20 @@ class _Extractor:
             return
         for clause in ("where", "having", "qualify"):
             node = select.args.get(clause)
-            if node is None:
+            if node is not None:
+                self._predicates(node.this)
+
+    def _predicates(self, condition: exp.Expr) -> None:
+        """A filter call, with its code meanings, for each predicate of a condition."""
+        for predicate in _conjuncts(condition):
+            if id(predicate) in self.join_links:
                 continue
-            for predicate in _conjuncts(node.this):
-                if id(predicate) in self.join_links:
-                    continue
-                origin = self._fragment_origin(predicate)
-                if origin is None:
-                    self._unattributed(predicate)
-                elif origin.columns:
-                    self._add(Call("filter", self._sorted(origin), self._render(predicate)))
-                    self._code_meanings(predicate)
+            origin = self._fragment_origin(predicate)
+            if origin is None:
+                self._unattributed(predicate)
+            elif origin.columns:
+                self._add(Call("filter", self._sorted(origin), self._render(predicate)))
+                self._code_meanings(predicate)
 
     def _code_meanings(self, predicate: exp.Expr) -> None:
         for comparison in find_all_in_scope(predicate, exp.EQ, exp.NEQ, exp.In):
@@ -563,16 +655,26 @@ class _Extractor:
                     self._add(Call("code meaning", (name,), sql, value=value.name))
 
     def _counting(self, scope: Scope) -> None:
-        aggregates = list(find_all_in_scope(scope.expression, exp.AggFunc))
+        aggregates = [
+            node
+            for node in find_all_in_scope(scope.expression, exp.AggFunc)
+            if type(node) in _AGGREGATES
+        ]
         if not aggregates:
             return
         fanned_out = self._input_fans_out(scope)
         for aggregate in aggregates:
-            origin = self._fragment_origin(aggregate)
+            # The call is the aggregate with the clauses around it: FILTER, OVER and the like.
+            fragment: exp.Expr = aggregate
+            while isinstance(fragment.parent, _AGGREGATE_WRAPPERS) and fragment.arg_key == "this":
+                fragment = fragment.parent
+                if isinstance(fragment, exp.Filter):
+                    self._predicates(fragment.expression.this)
+            origin = self._fragment_origin(fragment)
             if origin is None:
-                self._unattributed(aggregate)
+                self._unattributed(fragment)
             else:
-                sql = self._render(aggregate)
+                sql = self._render(fragment)
                 self._add(Call("counting", self._sorted(origin), sql, fanned_out=fanned_out))
 
     def _dates(self, scope: Scope) -> None:
@@ -587,7 +689,7 @@ class _Extractor:
                 if not any(id(node) in self.unattributed for node in _ancestors(column)):
                     self._unattributed(fragment)
                 continue
-            if origin.direct and origin.columns & self.profile.dates:
+            if origin.columns & self.profile.dates and (origin.direct or _may_hold_a_date(column)):
                 fragment_origin = self._fragment_origin(fragment)
                 if fragment_origin is None:
                     self._unattributed(fragment)
@@ -664,7 +766,7 @@ class _Extractor:
         projected = _projections(source, name)
         if projected is None or len(projected) != 1:
             return False
-        ((_, expression),) = projected
+        (expression,) = projected
         group = select.args.get("group")
         if group is not None:
             return group.expressions == [expression]
@@ -712,12 +814,12 @@ class _Extractor:
         projected = _projections(source, name)
         return None if projected is None else self._projected_origin(projected)
 
-    def _projected_origin(self, projected: list[tuple[Scope, exp.Expr]]) -> _Origin | None:
+    def _projected_origin(self, projected: list[exp.Expr]) -> _Origin | None:
         origins = [
             self._origin(expression)
             if isinstance(expression, exp.Column)
             else self._fragment_origin(expression)
-            for _, expression in projected
+            for expression in projected
         ]
         if any(origin is None for origin in origins):
             return None
@@ -737,23 +839,49 @@ class _Extractor:
     # Output
 
     def _render(self, fragment: exp.Expr) -> str:
-        """The fragment as Databricks SQL, each source column passed through as table.COLUMN."""
+        """The fragment as Databricks SQL, each source column passed through as table.COLUMN.
+
+        Such a column keeps the query's qualifier instead, with the schema's column name, when
+        the qualifier names a source inside the fragment (a subquery's own FROM), or when the
+        fragment reaches the column's table through more than one qualifier (a self-join), so
+        that the rendered SQL still reads as one query.
+        """
         rendered = fragment.copy()
-        pairs = list(zip(fragment.walk(), rendered.walk(), strict=True))
-        for original, copied in pairs:
-            if not isinstance(original, exp.Column):
-                continue
+        pairs = [
+            (original, copied)
+            for original, copied in zip(fragment.walk(), rendered.walk(), strict=True)
+            if isinstance(original, exp.Column)
+        ]
+        sources: dict[int, tuple[str, str]] = {}
+        qualifiers: dict[str, set[str]] = {}
+        for original, _ in pairs:
             origin = self._origin(original)
             source = None if origin is None else origin.column
-            if source is None:
+            if source is not None:
+                table, name = source.split(".")
+                sources[id(original)] = (table, name)
+                qualifiers.setdefault(table, set()).add(original.table)
+        for original, copied in pairs:
+            if id(original) not in sources:
                 continue
-            table, name = source.split(".")
+            table, name = sources[id(original)]
+            if len(qualifiers[table]) > 1 or self._bound_inside(original, fragment):
+                table = original.table
             replacement = exp.column(name, table)
             if copied is rendered:
                 rendered = replacement
             else:
                 copied.replace(replacement)
         return rendered.sql(dialect=DIALECT, comments=False)
+
+    def _bound_inside(self, column: exp.Column, fragment: exp.Expr) -> bool:
+        """Whether the source a column's qualifier names is declared inside the fragment."""
+        scope = self.owners.get(id(column))
+        binding = None if scope is None else _binding_scope(scope, column.table)
+        if binding is None:
+            return False
+        declared = binding.expression
+        return declared is fragment or any(node is fragment for node in _ancestors(declared))
 
     def _add(self, call: Call) -> None:
         self.calls[call.kind].append(call)
@@ -769,15 +897,21 @@ class _Extractor:
 
 def _find_source(scope: Scope, name: str) -> exp.Table | Scope | None:
     """The source a column's table qualifier names, looking outward from a correlated subquery."""
+    binding = _binding_scope(scope, name)
+    return None if binding is None else binding.sources[name]
+
+
+def _binding_scope(scope: Scope, name: str) -> Scope | None:
+    """The scope that declares the source a column's table qualifier names."""
     current: Scope | None = scope
     while current is not None:
         if name in current.sources:
-            return current.sources[name]
+            return current
         current = current.parent if current.can_be_correlated else None
     return None
 
 
-def _projections(scope: Scope, name: str) -> list[tuple[Scope, exp.Expr]] | None:
+def _projections(scope: Scope, name: str) -> list[exp.Expr] | None:
     """The expressions a scope selects under an output name; one per branch of a set operation."""
     expression = scope.expression
     if not isinstance(expression, exp.Query):
@@ -788,10 +922,10 @@ def _projections(scope: Scope, name: str) -> list[tuple[Scope, exp.Expr]] | None
     return _projections_at(scope, names.index(name))
 
 
-def _projections_at(scope: Scope, index: int) -> list[tuple[Scope, exp.Expr]] | None:
+def _projections_at(scope: Scope, index: int) -> list[exp.Expr] | None:
     expression = scope.expression
     if isinstance(expression, exp.SetOperation):
-        projected: list[tuple[Scope, exp.Expr]] = []
+        projected: list[exp.Expr] = []
         for branch in scope.set_operation_scopes:
             branch_projected = _projections_at(branch, index)
             if branch_projected is None:
@@ -799,7 +933,7 @@ def _projections_at(scope: Scope, index: int) -> list[tuple[Scope, exp.Expr]] | 
             projected += branch_projected
         return projected
     if isinstance(expression, exp.Select) and index < len(expression.expressions):
-        return [(scope, expression.expressions[index].unalias())]
+        return [expression.expressions[index].unalias()]
     return None
 
 
