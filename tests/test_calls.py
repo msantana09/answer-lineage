@@ -337,6 +337,52 @@ ALLOWED = [
         id="comma joins chained",
     ),
     pytest.param(
+        "SELECT count(*) AS devices FROM device d, patient p, mdrfoi m "
+        "WHERE d.MDR_REPORT_KEY = m.MDR_REPORT_KEY AND p.MDR_REPORT_KEY = m.MDR_REPORT_KEY",
+        [
+            join(
+                "device.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY "
+                "AND patient.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="comma joins to a table written last",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM mdrfoi m JOIN device d ON 1 = 1 "
+        "WHERE m.MDR_REPORT_KEY = d.MDR_REPORT_KEY",
+        [
+            join(
+                "1 = 1 AND mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="inner join keyed in WHERE",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM mdrfoi JOIN device USING (MDR_REPORT_KEY) "
+        "JOIN patient USING (MDR_REPORT_KEY)",
+        [
+            REPORT_KEY_JOIN,
+            join(
+                "COALESCE(mdrfoi.MDR_REPORT_KEY, device.MDR_REPORT_KEY) = patient.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="USING joins chained",
+    ),
+    pytest.param(
         "SELECT count(*) AS devices FROM (mdrfoi, device) "
         "WHERE mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY",
         [REPORT_KEY_JOIN, counting("COUNT(*)", fanned_out=True)],
@@ -584,6 +630,58 @@ ALLOWED = [
         [],
         id="date_add with a unit",
     ),
+    pytest.param(
+        "SELECT CAST(MDR_REPORT_KEY AS DECIMAL(10, 2)) AS k, "
+        "CASE WHEN EVENT_TYPE IS NULL THEN 'none' ELSE EVENT_TYPE || '!' END AS t FROM mdrfoi "
+        "WHERE NOT (-length(EVENT_TYPE) * 2 + 4 / 2 - 7 % 3 - div(9, 2) > 3) "
+        "AND REPORT_SOURCE_CODE <=> 'M' AND EVENT_TYPE ILIKE 'd%' AND TRUE LIMIT 10 OFFSET 5",
+        [
+            filter_(
+                "NOT (-LENGTH(mdrfoi.EVENT_TYPE) * 2 + 4 / 2 - 7 % 3 - (9 DIV 2) > 3)",
+                "mdrfoi.EVENT_TYPE",
+            ),
+            filter_(
+                "mdrfoi.REPORT_SOURCE_CODE IS NOT DISTINCT FROM 'M'", "mdrfoi.REPORT_SOURCE_CODE"
+            ),
+            filter_("mdrfoi.EVENT_TYPE ILIKE 'd%'", "mdrfoi.EVENT_TYPE"),
+        ],
+        [],
+        id="casts, CASE, operators and LIMIT",
+    ),
+    pytest.param(
+        "SELECT MDR_REPORT_KEY FROM mdrfoi INTERSECT SELECT MDR_REPORT_KEY FROM device "
+        "EXCEPT SELECT MDR_REPORT_KEY FROM patient",
+        [],
+        [],
+        id="INTERSECT and EXCEPT",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE, last(REPORT_SOURCE_CODE) RESPECT NULLS AS latest FROM mdrfoi "
+        "GROUP BY EVENT_TYPE HAVING count(*) > 1",
+        [
+            counting(
+                "LAST(mdrfoi.REPORT_SOURCE_CODE) RESPECT NULLS",
+                "mdrfoi.REPORT_SOURCE_CODE",
+                fanned_out=False,
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="HAVING and RESPECT NULLS",
+    ),
+    pytest.param(
+        "SELECT row_number() OVER w AS n FROM mdrfoi WINDOW w AS (PARTITION BY EVENT_TYPE "
+        "ORDER BY DATE_RECEIVED ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+        [date("mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED")],
+        [],
+        id="named window with a frame",
+    ),
+    pytest.param(
+        "SELECT to_date(DATE_RECEIVED, 'MM/dd/yyyy') + INTERVAL 30 DAY AS due FROM mdrfoi",
+        [date("TO_DATE(mdrfoi.DATE_RECEIVED, 'MM/dd/yyyy')", "mdrfoi.DATE_RECEIVED")],
+        [],
+        id="INTERVAL",
+    ),
 ]
 
 
@@ -593,8 +691,8 @@ def test_calls(sql: str, calls: list[Call], not_extracted: list[str]):
     assert extraction == Extraction(tuple(calls), tuple(not_extracted))
 
 
-@pytest.mark.parametrize(("sql", "calls", "not_extracted"), ALLOWED)
-def test_executed_sql_gives_the_same_calls(sql: str, calls: list[Call], not_extracted: list[str]):
+@pytest.mark.parametrize("sql", [pytest.param(case.values[0], id=case.id) for case in ALLOWED])
+def test_executed_sql_gives_the_same_calls(sql: str):
     tree = check_statement(sql, SCHEMA)
     reparsed = sqlglot.parse_one(executed_sql(tree, SCHEMA), dialect="databricks")
     assert isinstance(reparsed, exp.Query)
@@ -663,24 +761,67 @@ def test_executed_sql_names_every_table_fully(sql: str, executed: str):
         ("SELECT maude.btrim(FOI_TEXT) FROM foitext", "not a built-in function"),
         ("SELECT maude.upper(FOI_TEXT) FROM foitext", "not a built-in function"),
         ("SELECT * FROM mdrfoi CROSS JOIN device", "CROSS JOIN"),
-        ("SELECT * FROM mdrfoi JOIN device", "has no key condition"),
-        ("SELECT * FROM mdrfoi JOIN device ON TRUE", "has no key condition"),
-        ("SELECT * FROM mdrfoi, device", "comma join"),
+        ("SELECT * FROM mdrfoi JOIN device", "main.maude.device AS device is not linked"),
+        ("SELECT * FROM mdrfoi JOIN device ON TRUE", "main.maude.device AS device is not linked"),
+        ("SELECT * FROM mdrfoi, device", "main.maude.device AS device is not linked"),
         (
             "SELECT count(*) FROM mdrfoi m, device d, patient p "
             "WHERE d.MDR_REPORT_KEY = p.MDR_REPORT_KEY",
-            "comma join to main.maude.device",
+            "main.maude.device AS d is not linked to main.maude.mdrfoi AS m",
         ),
         (
             "SELECT count(*) FROM mdrfoi m, device d, patient p, foitext f "
             "WHERE m.MDR_REPORT_KEY = d.MDR_REPORT_KEY AND p.MDR_REPORT_KEY = f.MDR_REPORT_KEY",
-            "comma join to main.maude.patient",
+            "main.maude.patient AS p is not linked",
         ),
         (
             "SELECT count(*) FROM mdrfoi m JOIN device d ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY, "
             "patient p, foitext f WHERE p.MDR_REPORT_KEY = f.MDR_REPORT_KEY",
-            "comma join to main.maude.patient",
+            "main.maude.patient AS p is not linked",
         ),
+        ("SELECT * FROM mdrfoi m JOIN device d ON 1 = 1", "main.maude.device AS d is not linked"),
+        (
+            "SELECT * FROM mdrfoi m JOIN device d ON m.EVENT_TYPE = 'D' AND d.BRAND_NAME = 'X'",
+            "main.maude.device AS d is not linked",
+        ),
+        (
+            "SELECT * FROM mdrfoi m JOIN device d ON m.MDR_REPORT_KEY = m.MDR_REPORT_KEY",
+            "main.maude.device AS d is not linked",
+        ),
+        (
+            "SELECT * FROM mdrfoi m JOIN device d "
+            "ON COALESCE(m.EVENT_TYPE, d.MDR_REPORT_KEY) = d.MDR_REPORT_KEY",
+            "main.maude.device AS d is not linked",
+        ),
+        (
+            "SELECT count(*) FROM mdrfoi m NATURAL JOIN (SELECT BRAND_NAME FROM device) b",
+            "the subquery b is not linked",
+        ),
+        (
+            "SELECT count(*) FROM mdrfoi a, device b JOIN patient c USING (MDR_REPORT_KEY) "
+            "WHERE b.BRAND_NAME = c.PATIENT_SEQUENCE_NUMBER",
+            "USING or NATURAL JOIN after a comma join",
+        ),
+        (
+            "SELECT count(*) FROM mdrfoi LATERAL VIEW explode(array('a', 'b')) t AS v",
+            "LATERAL VIEW t is not linked",
+        ),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = ${x}", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = @x", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = @@x", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = $1", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = ?", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = :event", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = {event}", "parameter"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = '${x}'", "variable substitution"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = '$\\{x}'", "variable substitution"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = '\\u0024{x}'", "variable substitution"),
+        ("SELECT `${x}` FROM mdrfoi", "variable substitution"),
+        ("SELECT * FROM mdrfoi VERSION AS OF 1", "time travel"),
+        ("SELECT * FROM mdrfoi TABLESAMPLE (10 PERCENT)", "table sample"),
+        ("SELECT * FROM mdrfoi PIVOT (count(*) FOR EVENT_TYPE IN ('D', 'IN'))", "pivot"),
+        ("SELECT * FROM mdrfoi DISTRIBUTE BY EVENT_TYPE", "distribute"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE IN (VALUES ('D'))", "values"),
         ("SELECT TRANSFORM(*) USING 'sh -c id' AS (out) FROM mdrfoi", "TRANSFORM"),
         (
             "SELECT TRANSFORM(MDR_REPORT_KEY) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' "

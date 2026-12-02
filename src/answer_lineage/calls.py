@@ -7,6 +7,7 @@ the query makes (filters, code meanings, joins, date handling, counting), read f
 tree only.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
@@ -94,37 +95,99 @@ class Refused(Exception):
         self.reason = reason
 
 
-# Statement nodes: a read query never contains one, so any of them anywhere refuses the query.
-_STATEMENT_NODES: tuple[type[exp.Expr], ...] = (
-    exp.Insert,  # including INSERT OVERWRITE and WITH ... INSERT
-    exp.Update,
-    exp.Delete,
-    exp.Merge,
-    exp.Copy,
-    exp.Create,  # including CREATE TABLE ... AS SELECT
-    exp.Drop,
-    exp.Alter,
-    exp.TruncateTable,
-    exp.Command,  # what sqlglot makes of statements it does not model, e.g. EXECUTE IMMEDIATE
-    exp.Set,
-    exp.Use,
-    exp.Block,
-    exp.Execute,
-    exp.Declare,
-    exp.Transaction,
-    exp.Commit,
-    exp.Grant,
-    exp.Refresh,
-    exp.Cache,
-    exp.Uncache,
-    exp.LoadData,
-    exp.Analyze,
-    exp.Describe,
-    exp.Show,
-    exp.Pragma,
-    exp.Kill,
-    exp.Into,  # SELECT ... INTO a table
+# Parameter markers and variable references: each stands for a value the warehouse fills in at
+# run time, so the query it runs would not be the query that was checked. `?`, `:name` and
+# `{name}` parse as placeholders; `${name}`, `@name`, `@@name` and `$1` as parameters.
+_PARAMETERS: tuple[type[exp.Expr], ...] = (exp.Placeholder, exp.Parameter, exp.SessionParameter)
+
+# The node classes a read query over the served tables is made of, apart from functions (see
+# `_ALLOWED_FUNCTIONS`), matched by exact class. Any other node refuses the query, so a construct
+# nobody has looked at cannot pass by default.
+_ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
+    {
+        # Queries and set operations
+        exp.Select,
+        exp.Union,
+        exp.Intersect,
+        exp.Except,
+        exp.Subquery,
+        exp.With,
+        exp.CTE,
+        # Clauses
+        exp.From,
+        exp.Join,
+        exp.Lateral,  # LATERAL VIEW; `_check_sources` allows only explode and posexplode
+        exp.Where,
+        exp.Group,
+        exp.Having,
+        exp.Qualify,
+        exp.Order,
+        exp.Ordered,
+        exp.Limit,
+        exp.Offset,
+        exp.Distinct,
+        exp.Window,  # OVER (...), and WINDOW w AS (...)
+        exp.WindowSpec,  # ROWS or RANGE BETWEEN ...
+        # Clauses around an aggregate
+        exp.Filter,
+        exp.WithinGroup,
+        exp.IgnoreNulls,
+        exp.RespectNulls,
+        # Names
+        exp.Table,
+        exp.TableAlias,
+        exp.Column,
+        exp.Identifier,
+        exp.Star,
+        exp.Alias,
+        exp.Var,  # a bare keyword: the DAY of date_add(DAY, 30, ...) or of INTERVAL 30 DAY
+        # Values
+        exp.Literal,
+        exp.Null,
+        exp.Boolean,
+        exp.Interval,
+        # Operators and predicates
+        exp.Paren,
+        exp.Not,
+        exp.Neg,
+        exp.Add,
+        exp.Sub,
+        exp.Mul,
+        exp.Div,
+        exp.IntDiv,  # div(a, b), a DIV b
+        exp.Mod,
+        exp.DPipe,  # ||
+        exp.EQ,
+        exp.NEQ,
+        exp.GT,
+        exp.GTE,
+        exp.LT,
+        exp.LTE,
+        exp.NullSafeEQ,  # <=>
+        exp.NullSafeNEQ,
+        exp.Is,
+        exp.Between,
+        exp.Like,
+        exp.ILike,
+        exp.In,
+        # Data types, in casts
+        exp.DataType,
+        exp.DataTypeParam,
+        # Lambdas, subscripts and colon paths
+        exp.Lambda,
+        exp.Bracket,  # array[i], element_at
+        exp.JSONPath,  # the path of column:field.subfield
+        exp.JSONPathRoot,
+        exp.JSONPathKey,
+    }
 )
+
+# Plain names for refused constructs whose sqlglot class name would not tell an agent what to
+# change; any other refused construct is named by its class name in words.
+_CONSTRUCT_NAMES: Mapping[type[exp.Expr], str] = {
+    exp.QueryTransform: "TRANSFORM ... USING (it runs a script on the warehouse)",
+    exp.Version: "time travel (VERSION AS OF, TIMESTAMP AS OF)",
+}
 
 # The aggregates a query may call, matched by exact node class. Where the class name differs
 # from the SQL name, the comment gives the SQL names that parse to it.
@@ -241,6 +304,9 @@ _ALLOWED_FUNCTIONS: frozenset[type[exp.Func]] = frozenset(
 # Functions sqlglot has no class for, by lower-cased name.
 _ALLOWED_ANONYMOUS_FUNCTIONS = frozenset({"btrim", "make_date"})
 
+# The `meta` key that marks a join written with USING or NATURAL, before qualify rewrites it.
+_WRITTEN_WITH_USING = "written_with_using"
+
 _COMPARISONS: tuple[type[exp.Expr], ...] = (
     exp.EQ,
     exp.NEQ,
@@ -275,19 +341,23 @@ def check_statement(sql: str, schema: Schema) -> exp.Query:
     try:
         _check_query(tree, tokens, schema)
         # The tree must also regenerate as the executed SQL, which recurses deeper than parsing.
-        executed_sql(tree, schema)
+        executed = executed_sql(tree, schema)
     except RecursionError as error:
         raise Refused("the query is nested too deeply to check; flatten its subqueries") from error
+    # Spark can replace ${name} anywhere in the SQL text, strings and quoted names included,
+    # before parsing it. The executed SQL is read too, because an escape such as '$\{x}' or
+    # '${x}' is written there as ${x}.
+    if "${" in sql or "${" in executed:
+        raise Refused(
+            "${...} is variable substitution, which the warehouse can apply before parsing; "
+            "remove it, from strings and quoted names too"
+        )
     return tree
 
 
 def _check_query(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
     """Raise `Refused` unless a parsed SELECT reads only served tables, as one read query."""
-    for node in tree.walk():
-        if isinstance(node, _STATEMENT_NODES):
-            raise Refused(f"{node.key.upper()} is not allowed inside a query")
-        if isinstance(node, exp.QueryTransform):
-            raise Refused("TRANSFORM ... USING runs an external script; it is not allowed")
+    _check_nodes(tree)
     _check_cte_names(tree)
     try:
         tables = _schema_table_references(tree)
@@ -296,7 +366,6 @@ def _check_query(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
     for table in tables:
         _served_table(table, schema)
     _check_sources(tree)
-    _check_functions(tree)
     _check_joins(tree, tokens, schema)
 
 
@@ -377,19 +446,44 @@ def _check_sources(tree: exp.Query) -> None:
             )
 
 
-def _check_functions(tree: exp.Query) -> None:
-    for node in tree.find_all(exp.Func):
-        if isinstance(node.parent, exp.Dot) and node.arg_key == "expression":
+def _check_nodes(tree: exp.Query) -> None:
+    """Refuse any node that is not on the allowlists, naming the construct.
+
+    A table reference that is not a plain name, such as `read_files(...)` or `IDENTIFIER(...)`,
+    is not descended into: `_served_table` refuses it as not a table.
+    """
+    for node in tree.walk(
+        prune=lambda node: isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier)
+    ):
+        kind = type(node)
+        if kind in _PARAMETERS:
+            raise Refused(
+                "parameter markers and variables are not allowed; write each value into the query"
+            )
+        if kind in _ALLOWED_NODES:
+            continue
+        if kind is exp.Dot and isinstance(node.expression, exp.Func):
             # schema.function(...) names a user-defined function, whatever it is called.
-            raise Refused(f"{node.parent.sql(dialect=DIALECT)} is not a built-in function")
-        if type(node) is exp.Anonymous:
-            name = node.name.lower()
-            allowed = name in _ALLOWED_ANONYMOUS_FUNCTIONS
-        else:
-            name = node.sql_name().lower()
-            allowed = type(node) in _ALLOWED_FUNCTIONS
-        if not allowed:
-            raise Refused(f"function {name} is not allowed")
+            raise Refused(f"{node.sql(dialect=DIALECT)} is not a built-in function")
+        if isinstance(node, exp.Func):
+            _check_function(node)
+            continue
+        name = _CONSTRUCT_NAMES.get(kind) or re.sub(r"(?<!^)(?=[A-Z])", " ", kind.__name__).lower()
+        written = node.sql(dialect=DIALECT)
+        if len(written) > 60:
+            written = written[:57] + "..."
+        raise Refused(f"{name} is not allowed in a query: {written}")
+
+
+def _check_function(node: exp.Func) -> None:
+    if type(node) is exp.Anonymous:
+        name = node.name.lower()
+        allowed = name in _ALLOWED_ANONYMOUS_FUNCTIONS
+    else:
+        name = node.sql_name().lower()
+        allowed = type(node) in _ALLOWED_FUNCTIONS
+    if not allowed:
+        raise Refused(f"function {name} is not allowed")
 
 
 def _check_cte_names(tree: exp.Query) -> None:
@@ -407,7 +501,7 @@ def _check_cte_names(tree: exp.Query) -> None:
 
 
 def _check_joins(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
-    """Refuse a join that pairs every row with every row."""
+    """Refuse a query that pairs every row of one source with every row of another."""
     # A comma join and CROSS JOIN parse to the same node, so the written keyword is read from
     # the tokens.
     if any(
@@ -415,29 +509,77 @@ def _check_joins(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
         for a, b in pairwise(tokens)
     ):
         raise Refused("CROSS JOIN is not allowed; join on a key with JOIN ... ON")
-    comma_joins = False
-    for join in tree.find_all(exp.Join):
-        on = join.args.get("on")
-        if isinstance(on, exp.Boolean) and on.this is True:
-            # A JOIN without ON parses to ON TRUE.
-            raise Refused(
-                f"the join to {join.this.sql(dialect=DIALECT)} has no key condition; "
-                "join with ON <column> = <column>"
-            )
-        comma_joins = comma_joins or _is_comma_join(join)
-    if not comma_joins:
+    if tree.find(exp.Join, exp.Lateral) is None:
         return
     try:
         scopes = traverse_scope(_qualify(tree, schema))
     except OptimizeError as error:
         raise Refused(f"the query's names cannot be resolved: {error}") from error
     for scope in scopes:
-        for join in find_all_in_scope(scope.expression, exp.Join):
-            if _is_comma_join(join) and not _comma_join_links(scope, join):
-                raise Refused(
-                    f"the comma join to {join.this.sql(dialect=DIALECT)} needs a WHERE equality "
-                    "between its columns and those of a table before it in FROM"
-                )
+        if isinstance(scope.expression, exp.Select):
+            _check_linked(scope.expression)
+
+
+def _check_linked(select: exp.Select) -> None:
+    """Refuse a SELECT of a qualified tree whose sources are not all linked to each other.
+
+    The sources (tables, CTEs, subqueries and LATERAL VIEWs) are the nodes of a graph. Each
+    equality between columns of two sources is an edge, found among the top-level AND terms of
+    a join's ON (qualify writes USING and NATURAL out as ON) and of WHERE; a LATERAL VIEW is
+    linked to the sources its exploded expression reads. A source the first one cannot reach
+    pairs its rows with every row of the others.
+    """
+    sources = _sources(select)
+    if len(sources) < 2:
+        return
+    names = [source.alias_or_name for source in sources]
+    edges = [link.sources for link in _where_links(select)]
+    for join in find_all_in_scope(select, exp.Join):
+        written_with_using = bool(join.meta.get(_WRITTEN_WITH_USING))
+        earlier = join.parent.args["joins"][: join.index] if join.parent is not None else []
+        if written_with_using and any(_is_comma_join(other) for other in earlier):
+            # Spark reads `a, b JOIN c USING (k)` as `a, (b JOIN c USING (k))`, while qualify
+            # takes k from a; the check would then read another query than the warehouse runs.
+            raise Refused(
+                "a USING or NATURAL JOIN after a comma join joins only the table just before it; "
+                "write it as JOIN ... ON <column> = <column>"
+            )
+        on = join.args.get("on")
+        for predicate in _conjuncts(on) if on is not None else []:
+            link = _link(predicate, set(names), written_with_using)
+            if link is not None:
+                edges.append(link.sources)
+    for lateral in select.args.get("laterals") or []:
+        edges += [
+            (lateral.alias_or_name, column.table)
+            for column in lateral.this.find_all(exp.Column)
+            if column.table in names
+        ]
+    neighbours: dict[str, set[str]] = {name: set() for name in names}
+    for left, right in edges:
+        neighbours[left].add(right)
+        neighbours[right].add(left)
+    reached = {names[0]}
+    pending = [names[0]]
+    while pending:
+        for name in neighbours[pending.pop()] - reached:
+            reached.add(name)
+            pending.append(name)
+    for source in sources:
+        if source.alias_or_name not in reached:
+            raise Refused(
+                f"{_describe_source(source)} is not linked to {_describe_source(sources[0])} "
+                "by an equality between their columns; join it on a key with "
+                "ON <column> = <column>, USING (<column>) or an equality in WHERE"
+            )
+
+
+def _describe_source(source: exp.Expr) -> str:
+    if isinstance(source, exp.Lateral):
+        return f"LATERAL VIEW {source.alias_or_name}"
+    if isinstance(source, exp.Subquery):
+        return f"the subquery {source.alias_or_name}"
+    return source.sql(dialect=DIALECT)
 
 
 def _is_comma_join(join: exp.Join) -> bool:
@@ -445,41 +587,81 @@ def _is_comma_join(join: exp.Join) -> bool:
     return join.text("kind").upper() == "CROSS"
 
 
-def _comma_join_links(scope: Scope, join: exp.Join) -> list[exp.EQ]:
-    """The WHERE equalities between a comma-joined source and the sources before it in FROM.
+def _is_inner_join(join: exp.Join) -> bool:
+    return _is_comma_join(join) or _join_type(join) == "inner"
 
-    Each equality belongs to the later of its two sources, so it links one join only.
+
+@dataclass(frozen=True)
+class _Link:
+    """An equality between columns of two different sources of one SELECT."""
+
+    equality: exp.EQ
+    sources: tuple[str, str]
+    """The two sources' names in the query, as the equality's sides name them."""
+
+
+def _link(predicate: exp.Expr, names: set[str], written_with_using: bool = False) -> _Link | None:
+    """The link `predicate` makes, if it is an equality between columns of two of `names`.
+
+    In the ON that qualify writes for a USING or NATURAL join, a side can be the COALESCE of the
+    key columns that earlier USING joins merged, such as `COALESCE(a.k, b.k) = c.k`. Those
+    sources are linked to each other already, so the side is read as its first column.
     """
-    select = scope.expression
+    if not isinstance(predicate, exp.EQ):
+        return None
+    sides: list[str] = []
+    for side in (predicate.this.unnest(), predicate.expression.unnest()):
+        if written_with_using and isinstance(side, exp.Coalesce):
+            side = side.this
+        if not (isinstance(side, exp.Column) and side.table in names):
+            return None
+        sides.append(side.table)
+    left, right = sides
+    return None if left == right else _Link(predicate, (left, right))
+
+
+def _where_links(select: exp.Select) -> list[_Link]:
+    """The links among the top-level AND terms of a SELECT's WHERE."""
     where = select.args.get("where")
     if where is None:
         return []
-    before: set[str] = set()
-    for source in _written_sources(select):
-        if source is join.this:
-            break
-        before.add(source.alias_or_name)
-    joined = join.this.alias_or_name
-    links: list[exp.EQ] = []
-    for predicate in _conjuncts(where.this):
-        if isinstance(predicate, exp.EQ):
-            left, right = predicate.this, predicate.expression
-            if isinstance(left, exp.Column) and isinstance(right, exp.Column):
-                tables = {left.table, right.table}
-                if joined in tables and tables & before:
-                    links.append(predicate)
+    names = {source.alias_or_name for source in _sources(select)}
+    links = (_link(predicate, names) for predicate in _conjuncts(where.this))
+    return [link for link in links if link is not None]
+
+
+def _join_links(select: exp.Select) -> dict[int, list[exp.Expr]]:
+    """The WHERE links that are join keys, by the id of the join each belongs to.
+
+    A link belongs to the join of the later of its two sources in the order written, when that
+    is an inner join (a comma join, or JOIN without a side). On any other source, the equality
+    filters rows the join has already made, so it stays a filter.
+    """
+    names = [source.alias_or_name for source in _sources(select)]
+    joins = {join.this.alias_or_name: join for join in find_all_in_scope(select, exp.Join)}
+    links: dict[int, list[exp.Expr]] = {}
+    for link in _where_links(select):
+        join = joins.get(max(link.sources, key=names.index))
+        if join is not None and _is_inner_join(join):
+            links.setdefault(id(join), []).append(link.equality)
     return links
 
 
-def _written_sources(select: exp.Expr) -> list[exp.Expr]:
-    """The tables and derived tables a query reads, in the order written, in parentheses too."""
-    clauses = [select.args["from_"], *(select.args.get("joins") or [])]
-    return [
+def _sources(select: exp.Select) -> list[exp.Expr]:
+    """The tables, derived tables and LATERAL VIEWs a SELECT reads, in the order written.
+
+    `FROM (a, b)` parses as a subquery around its tables; the tables are the sources.
+    """
+    from_ = select.args.get("from_")
+    clauses = [from_, *(select.args.get("joins") or [])] if from_ else []
+    sources: list[exp.Expr] = [
         node
         for clause in clauses
         for node in clause.dfs(prune=lambda node: isinstance(node, exp.Select | exp.SetOperation))
-        if isinstance(node, exp.Table | exp.Subquery) and node.alias_or_name
+        if isinstance(node, exp.Table)
+        or (isinstance(node, exp.Subquery) and isinstance(node.this, exp.Query))
     ]
+    return sources + list(select.args.get("laterals") or [])
 
 
 def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
@@ -498,8 +680,14 @@ def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
 def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
     """A copy of `tree` with every table and column qualified by sqlglot against `schema`.
 
-    Identifiers come back lower-cased, the way Databricks compares them.
+    Identifiers come back lower-cased, the way Databricks compares them. qualify rewrites a
+    USING or NATURAL join as ON; such a join is marked in its `meta` first, so the join check
+    can still tell how it was written.
     """
+    qualified = tree.copy()
+    for join in qualified.find_all(exp.Join):
+        if join.args.get("using") or join.text("method").upper() == "NATURAL":
+            join.meta[_WRITTEN_WITH_USING] = True
     mapping: dict[str, object] = {
         schema.catalog: {
             schema.schema: {
@@ -508,7 +696,7 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
         }
     }
     return qualify(
-        tree.copy(),
+        qualified,
         dialect=DIALECT,
         schema=mapping,
         catalog=schema.catalog,
@@ -596,26 +784,30 @@ class _Extractor:
     # The five kinds of call
 
     def _joins(self, scope: Scope) -> None:
-        for join in find_all_in_scope(scope.expression, exp.Join):
-            if _is_comma_join(join):
-                links = _comma_join_links(scope, join)
-                self.join_links.update(id(link) for link in links)
-                origins = [self._fragment_origin(link) for link in links]
-                if not links or None in origins:
-                    self._unattributed(join)
-                    continue
-                columns = frozenset().union(*(o.columns for o in origins if o is not None))
-                sql = " AND ".join(self._render(link) for link in links)
-                self._add(Call("join", tuple(sorted(columns)), sql, join_type="inner"))
-                continue
+        """A join call for each join: its ON, and the WHERE links that belong to it."""
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            return
+        where_links = _join_links(select)
+        for join in find_all_in_scope(select, exp.Join):
             on = join.args.get("on")
-            origin = None if on is None else self._fragment_origin(on)
-            if on is None or origin is None:
-                self._unattributed(on or join)
+            links = where_links.get(id(join), [])
+            self.join_links.update(id(link) for link in links)
+            conditions = ([on] if on is not None else []) + links
+            if not conditions:
+                # A comma-joined source can be linked only by equalities that belong to the
+                # join of a source written after it.
+                if not _is_comma_join(join):
+                    self._unattributed(join)
                 continue
-            self._add(
-                Call("join", self._sorted(origin), self._render(on), join_type=_join_type(join))
-            )
+            origins = [self._fragment_origin(condition) for condition in conditions]
+            if None in origins:
+                self._unattributed(on if on is not None else join)
+                continue
+            columns = frozenset().union(*(o.columns for o in origins if o is not None))
+            sql = " AND ".join(self._render(condition) for condition in conditions)
+            join_type = "inner" if _is_comma_join(join) else _join_type(join)
+            self._add(Call("join", tuple(sorted(columns)), sql, join_type=join_type))
 
     def _filters(self, scope: Scope) -> None:
         select = scope.expression
@@ -735,11 +927,11 @@ class _Extractor:
         if join.is_semi_or_anti_join:
             return False
         joined = join.this.alias_or_name
-        if _is_comma_join(join):
-            conditions: list[exp.Expr] = list(_comma_join_links(scope, join))
-        else:
-            on = join.args.get("on")
-            conditions = _conjuncts(on) if on is not None else []
+        on = join.args.get("on")
+        conditions = _conjuncts(on) if on is not None else []
+        select = scope.expression
+        if _is_inner_join(join) and isinstance(select, exp.Select):
+            conditions += [link.equality for link in _where_links(select) if joined in link.sources]
         keys: list[str] = []
         for condition in conditions:
             if not isinstance(condition, exp.EQ):
