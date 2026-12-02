@@ -3,8 +3,11 @@
 # file, every column STRING), writes the table list the statement check allows, and profiles every
 # column of the six data tables into the measured ledger.
 #
-# Widgets: catalog, schema, volume (the zips sit in /Volumes/<catalog>/<schema>/<volume>/zips/),
-# and tables (comma-separated table names to reload; empty reloads all of them).
+# Widgets: catalog, schema, volume (the zips sit in /Volumes/<catalog>/<schema>/<volume>/zips/);
+# mode, either load_and_profile (extract the zips, reload the tables, then profile them) or
+# profile_only (profile the tables an earlier load_and_profile run left in place, reading its line
+# counts from out/parts/; the code dictionaries are not profiled, so this mode skips them); and
+# tables (comma-separated table names to run; empty runs all of them).
 # Outputs in the volume: files/<table>/ (the extracted data), out/maude.json (the table list),
 # out/ledger.jsonl (the measured profile) and out/report.txt (the load checks, per table).
 
@@ -24,7 +27,14 @@ from databricks.sdk.runtime import dbutils, spark
 dbutils.widgets.text("catalog", "")
 dbutils.widgets.text("schema", "")
 dbutils.widgets.text("volume", "")
+dbutils.widgets.text("mode", "")
 dbutils.widgets.text("tables", "")
+
+MODES = ("load_and_profile", "profile_only")
+MODE = dbutils.widgets.get("mode")
+if MODE not in MODES:
+    raise ValueError(f"widget mode must be one of {MODES}, got {MODE!r}")
+PROFILE_ONLY = MODE == "profile_only"
 
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_]+$")
 # Column names stay as published, which includes hyphens (device's UDI-DI); SQL quotes them.
@@ -61,8 +71,30 @@ requested = [t.strip() for t in dbutils.widgets.get("tables").split(",") if t.st
 unknown = sorted(set(requested) - set(ALL_TABLES))
 if unknown:
     raise ValueError(f"unknown tables {unknown}; known: {sorted(ALL_TABLES)}")
+if PROFILE_ONLY and set(requested) & set(DICTIONARIES):
+    raise ValueError(f"profile_only skips the dictionaries {sorted(DICTIONARIES)}; drop them")
 # Smallest zip first, so a fault in any stage shows on a small file before the narratives load.
-TO_LOAD = sorted(requested or ALL_TABLES, key=lambda t: (ZIPS / ALL_TABLES[t]).stat().st_size)
+TO_RUN = sorted(
+    requested or (DATA_TABLES if PROFILE_ONLY else ALL_TABLES),
+    key=lambda t: (ZIPS / ALL_TABLES[t]).stat().st_size,
+)
+
+# Longer values are never parsed, which keeps the narratives out of the date check.
+DATE_MAX_LENGTH = 23
+# A bare year counts as a date only when it is four digits inside this range.
+YEAR_MIN, YEAR_MAX = 1900, 2100
+
+
+def parse_as(q: str, fmt: str) -> str:
+    """SQL that is the value as a timestamp when it is written in fmt, and NULL otherwise."""
+    if fmt == "yyyy":
+        return (
+            f"CASE WHEN length({q}) = 4 AND {q} RLIKE '^[0-9]{{4}}$'"
+            f" AND try_cast({q} AS INT) BETWEEN {YEAR_MIN} AND {YEAR_MAX}"
+            f" THEN try_to_timestamp({q}, 'yyyy') END"
+        )
+    return f"CASE WHEN length({q}) <= {DATE_MAX_LENGTH} THEN try_to_timestamp({q}, '{fmt}') END"
+
 
 DATE_FORMATS = [
     "MM/dd/yyyy",
@@ -70,9 +102,8 @@ DATE_FORMATS = [
     "yyyy/MM/dd HH:mm:ss",
     "yyyy/MM/dd HH:mm:ss.SSS",  # mdrfoi.DATE_FACILITY_AWARE
     "yyyyMMdd",
+    "yyyy",  # device.DATE_REMOVED_YEAR, device.IMPLANT_DATE_YEAR
 ]
-# Longer values are never parsed, which keeps the narratives out of the date check.
-DATE_MAX_LENGTH = 23
 DATE_MIN_SHARE = 0.99
 CODED_MAX_DISTINCT = 50
 # approx_count_distinct can read a little off; candidates up to this get an exact value count.
@@ -119,12 +150,12 @@ def sql_str(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-report(f"MAUDE load started {now()}; tables this run: {', '.join(TO_LOAD)}")
+report(f"MAUDE {MODE} started {now()}; tables this run: {', '.join(TO_RUN)}")
 
 # COMMAND ----------
 
 # Inspect every zip before extracting anything: one data member each, and a method zipfile reads.
-for table in TO_LOAD:
+for table in [] if PROFILE_ONLY else TO_RUN:
     with zipfile.ZipFile(ZIPS / ALL_TABLES[table]) as zf:
         members = [m for m in zf.infolist() if not m.is_dir()]
         listing = [(m.filename, m.file_size, m.compress_size, m.compress_type) for m in members]
@@ -194,6 +225,18 @@ def extract(table: str) -> tuple[Path, dict]:
     return dest, counts
 
 
+def extracted_file(table: str) -> tuple[Path, dict]:
+    """The file and line counts an earlier extract left, for a run that does not reload."""
+    counts_path = PARTS / f"{table}.lines.json"
+    if not counts_path.exists():
+        raise RuntimeError(f"{counts_path} is missing: run mode load_and_profile for {table}")
+    counts = json.loads(counts_path.read_text())
+    path = FILES / table / counts["file"]
+    if not path.exists() or path.stat().st_size != counts["bytes"]:
+        raise RuntimeError(f"{path} is not the extracted file: run mode load_and_profile")
+    return path, counts
+
+
 def header_of(path: Path, *, dictionary: bool) -> tuple[list[str], int]:
     """Column names from the file's first line, and that line's length in bytes."""
     with path.open("rb") as f:
@@ -250,16 +293,10 @@ def column_exprs(c: str) -> list[tuple[str, str]]:
         ("chars", f"sum(length({q}))"),
     ]
     for i, fmt in enumerate(DATE_FORMATS):
-        parsed = (
-            f"CASE WHEN length({q}) <= {DATE_MAX_LENGTH} THEN try_to_timestamp({q}, '{fmt}') END"
-        )
-        exprs.append((f"parse_{i}", f"count({parsed})"))
+        exprs.append((f"parse_{i}", f"count({parse_as(q, fmt)})"))
     if "DATE" in c.upper():
-        any_parse = ", ".join(f"try_to_timestamp({q}, '{fmt}')" for fmt in DATE_FORMATS)
-        unparsed = (
-            f"CASE WHEN {q} IS NOT NULL AND (length({q}) > {DATE_MAX_LENGTH}"
-            f" OR coalesce({any_parse}) IS NULL) THEN {q} END"
-        )
+        any_parse = ", ".join(parse_as(q, fmt) for fmt in DATE_FORMATS)
+        unparsed = f"CASE WHEN {q} IS NOT NULL AND coalesce({any_parse}) IS NULL THEN {q} END"
         exprs += [("unparsed_min", f"min({unparsed})"), ("unparsed_max", f"max({unparsed})")]
     if c.upper().endswith("_KEY"):
         exprs += [
@@ -420,18 +457,19 @@ def profile(table: str, columns: list[str]) -> tuple[list[dict], int, dict[str, 
 
 # COMMAND ----------
 
-for table in TO_LOAD:
+for table in TO_RUN:
     section_start = len(REPORT_LINES)
     started = time.monotonic()
     dictionary = table in DICTIONARIES
     fixed_header = None if dictionary else DATA_TABLES[table][1]
-    path, counts = extract(table)
+    path, counts = extracted_file(table) if PROFILE_ONLY else extract(table)
     extracted = time.monotonic()
     if fixed_header:
         columns, header_bytes = fixed_header, 0
     else:
         columns, header_bytes = header_of(path, dictionary=dictionary)
-    load(table, columns, header=fixed_header is None, dictionary=dictionary)
+    if not PROFILE_ONLY:
+        load(table, columns, header=fixed_header is None, dictionary=dictionary)
     loaded = time.monotonic()
     described = describe(table)
     (PARTS / f"{table}.columns.json").write_text(json.dumps(columns))
@@ -498,10 +536,17 @@ for table in TO_LOAD:
     with (PARTS / f"{table}.ledger.jsonl").open("w") as f:
         for row in ledger:
             f.write(json.dumps(row) + "\n")
-    report(
-        f"  timings: extract {extracted - started:.0f}s, load {loaded - extracted:.0f}s, "
-        f"profile {profiled - loaded:.0f}s; ledger rows {len(ledger)}"
+    year_parses = f"parse_{DATE_FORMATS.index('yyyy')}"
+    for c, s in stats.items():
+        if s[year_parses] and c not in marks["dates"]:
+            report(
+                f"  year-shaped values without a date mark {c}: "
+                f"{s[year_parses] / s['non_null']:.4%} of non-NULL"
+            )
+    stages = "" if PROFILE_ONLY else (
+        f"extract {extracted - started:.0f}s, load {loaded - extracted:.0f}s, "
     )
+    report(f"  timings: {stages}profile {profiled - loaded:.0f}s; ledger rows {len(ledger)}")
     save_section(table, section_start)
 
 # COMMAND ----------
@@ -563,7 +608,7 @@ with (OUT / "ledger.jsonl").open("w") as f:
     for row in coverage:
         f.write(json.dumps(row) + "\n")
 report()
-report(f"MAUDE load finished {now()}")
+report(f"MAUDE {MODE} finished {now()}")
 full_report = "".join((PARTS / f"{t}.report.txt").read_text() for t in ALL_TABLES)
 coverage_start = REPORT_LINES.index("== key coverage") - 1
 full_report += "\n".join(REPORT_LINES[coverage_start:]) + "\n"
