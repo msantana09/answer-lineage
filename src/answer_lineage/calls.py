@@ -1137,7 +1137,8 @@ class _Extractor:
         return False
 
     def _output_fans_out(self, scope: Scope) -> bool:
-        """Whether the rows a scope returns can repeat what it read. Grouping restarts the count."""
+        """Whether the rows a scope returns can repeat what it read. Grouping restarts the count,
+        but an explode in the select list returns a row per element after any grouping."""
         expression = scope.expression
         if isinstance(expression, exp.Lateral):
             return True
@@ -1145,6 +1146,10 @@ class _Extractor:
             return any(self._output_fans_out(branch) for branch in scope.set_operation_scopes)
         if not isinstance(expression, exp.Select):
             return False
+        if any(
+            projection.find(exp.Explode, exp.Posexplode) for projection in expression.expressions
+        ):
+            return True
         if expression.args.get("group") or expression.args.get("distinct"):
             return False
         return self._input_fans_out(scope)

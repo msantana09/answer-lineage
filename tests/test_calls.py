@@ -980,6 +980,13 @@ ALLOWED = [
         id="LATERAL VIEW of a constant",
     ),
     pytest.param(
+        "SELECT count(*) AS n FROM "
+        "(SELECT explode(array(MDR_REPORT_KEY, EVENT_TYPE)) AS v FROM mdrfoi) AS t",
+        [counting("COUNT(*)", fanned_out=True)],
+        [],
+        id="explode in the select list of a subquery",
+    ),
+    pytest.param(
         "SELECT t.label, count(*) AS reports FROM mdrfoi m "
         "JOIN (VALUES ('D', 'death'), ('IN', 'injury')) AS t(code, label) "
         "ON m.EVENT_TYPE = t.code GROUP BY t.label",
