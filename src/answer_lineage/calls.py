@@ -76,7 +76,7 @@ class Call:
     value: str | None = None
     """For a code meaning: the code value compared with the coded column."""
     fanned_out: bool | None = None
-    """For counting: whether a join or LATERAL VIEW can repeat the rows the aggregate reads."""
+    """For counting: whether a join, LATERAL VIEW or UNPIVOT can repeat the rows it reads."""
 
 
 @dataclass(frozen=True)
@@ -111,18 +111,29 @@ _ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
         exp.Intersect,
         exp.Except,
         exp.Subquery,
-        exp.With,
+        exp.With,  # `_check_nodes` refuses WITH RECURSIVE
         exp.CTE,
-        # Clauses
+        # Sources
         exp.From,
         exp.Join,
         exp.Lateral,  # LATERAL VIEW; `_check_sources` allows only explode and posexplode
+        exp.Values,  # VALUES (...), (...): rows written into the query
+        exp.TableSample,  # TABLESAMPLE (10 PERCENT), (100 ROWS), (BUCKET 1 OUT OF 10)
+        exp.Pivot,  # PIVOT and UNPIVOT
+        exp.PivotAlias,  # the 'D' AS death of PIVOT (... FOR EVENT_TYPE IN ('D' AS death))
+        # Clauses
         exp.Where,
         exp.Group,
+        exp.Rollup,  # ROLLUP (...), and GROUP BY ... WITH ROLLUP
+        exp.Cube,
+        exp.GroupingSets,
         exp.Having,
         exp.Qualify,
         exp.Order,
         exp.Ordered,
+        exp.Distribute,  # DISTRIBUTE BY
+        exp.Cluster,  # CLUSTER BY
+        exp.Sort,  # SORT BY
         exp.Limit,
         exp.Offset,
         exp.Distinct,
@@ -148,6 +159,7 @@ _ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
         exp.Interval,
         # Operators and predicates
         exp.Paren,
+        exp.Tuple,  # (a, b) IN (('x', 'y')), and a grouping set or VALUES row
         exp.Not,
         exp.Neg,
         exp.Add,
@@ -169,7 +181,10 @@ _ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
         exp.Between,
         exp.Like,
         exp.ILike,
+        exp.Escape,  # LIKE ... ESCAPE '!'
         exp.In,
+        exp.Any,  # = ANY (subquery), = SOME (subquery)
+        exp.All,  # <> ALL (subquery)
         # Data types, in casts
         exp.DataType,
         exp.DataTypeParam,
@@ -179,6 +194,8 @@ _ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
         exp.JSONPath,  # the path of column:field.subfield
         exp.JSONPathRoot,
         exp.JSONPathKey,
+        exp.JSONPathSubscript,  # column:items[0]
+        exp.JSONPathWildcard,  # column:items[*]
     }
 )
 
@@ -186,8 +203,12 @@ _ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
 # change; any other refused construct is named by its class name in words.
 _CONSTRUCT_NAMES: Mapping[type[exp.Expr], str] = {
     exp.QueryTransform: "TRANSFORM ... USING (it runs a script on the warehouse)",
-    exp.Version: "time travel (VERSION AS OF, TIMESTAMP AS OF)",
 }
+
+_TIME_TRAVEL = (
+    "time travel (VERSION AS OF, TIMESTAMP AS OF, table@v...) reads a table version other than "
+    "the served one; read the table without it"
+)
 
 # The aggregates a query may call, matched by exact node class. Where the class name differs
 # from the SQL name, the comment gives the SQL names that parse to it.
@@ -243,6 +264,9 @@ _ALLOWED_FUNCTIONS: frozenset[type[exp.Func]] = frozenset(
         exp.Lag,
         exp.Lead,
         exp.Ntile,
+        # Which rows ROLLUP, CUBE or GROUPING SETS added
+        exp.Grouping,
+        exp.GroupingId,
         # Casts
         exp.Cast,  # CAST, ::
         exp.TryCast,
@@ -387,7 +411,9 @@ def extract_calls(tree: exp.Query, schema: Schema, profile: Profile) -> Extracti
     """
     try:
         # Types tell a value computed from a date column apart from a count or other number.
-        qualified = annotate_types(_qualify(tree, schema), dialect=DIALECT)
+        qualified = annotate_types(
+            _qualify(tree, schema), schema=_column_types(schema), dialect=DIALECT
+        )
         scopes = traverse_scope(qualified)
     except OptimizeError:
         return Extraction(calls=(), not_extracted=(tree.sql(dialect=DIALECT, comments=False),))
@@ -434,10 +460,10 @@ def _served_table(table: exp.Table, schema: Schema) -> str:
 
 
 def _check_sources(tree: exp.Query) -> None:
-    """Rows come only from tables, CTEs, subqueries and LATERAL VIEW explode or posexplode."""
+    """Rows come only from tables, CTEs, subqueries, VALUES and LATERAL VIEW explode/posexplode."""
     for clause in tree.find_all(exp.From, exp.Join):
         source = clause.this
-        if not isinstance(source, exp.Table | exp.Subquery):
+        if not isinstance(source, exp.Table | exp.Subquery | exp.Values):
             raise Refused(f"cannot read from {source.key.upper()}; read tables, CTEs or subqueries")
     for lateral in tree.find_all(exp.Lateral):
         if not (lateral.args.get("view") and type(lateral.this) in (exp.Explode, exp.Posexplode)):
@@ -456,6 +482,22 @@ def _check_nodes(tree: exp.Query) -> None:
         prune=lambda node: isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier)
     ):
         kind = type(node)
+        # `mdrfoi@v1` parses as the table aliased by a parameter.
+        version_alias = kind is exp.Parameter and isinstance(node.parent, exp.TableAlias)
+        if kind is exp.Version or version_alias:
+            raise Refused(_TIME_TRAVEL)
+        # RECURSIVE is an argument of the WITH node, not a node of its own.
+        if kind is exp.With and node.args.get("recursive"):
+            raise Refused(
+                "WITH RECURSIVE can run without bound; write each level as its own CTE or join"
+            )
+        # The aggregate any(condition) and = ANY ('a', 'b') parse to the same node as
+        # = ANY (SELECT ...).
+        if kind in (exp.Any, exp.All) and not isinstance(node.this, exp.Query):
+            raise Refused(
+                "ANY and ALL are allowed only before a subquery, as in = ANY (SELECT ...); "
+                "compare with a list by IN, and count matching rows by count_if(...)"
+            )
         if kind in _PARAMETERS:
             raise Refused(
                 "parameter markers and variables are not allowed; write each value into the query"
@@ -525,17 +567,24 @@ def _check_joins(tree: exp.Query, tokens: list[Token], schema: Schema) -> None:
 def _check_linked(select: exp.Select) -> None:
     """Refuse a SELECT of a qualified tree whose sources are not all linked to each other.
 
-    The sources (tables, CTEs, subqueries and LATERAL VIEWs) are the nodes of a graph. Each
-    equality between columns of two sources is an edge, found among the top-level AND terms of
-    a join's ON (qualify writes USING and NATURAL out as ON) and of WHERE; a LATERAL VIEW is
-    linked to the sources its exploded expression reads. A source the first one cannot reach
-    pairs its rows with every row of the others.
+    The sources (tables, CTEs, subqueries, VALUES and LATERAL VIEWs) are the nodes of a graph.
+    Each equality (`=` or `<=>`) between two sources is an edge (see `_link`), found among the
+    top-level AND terms of a join's ON (qualify writes USING and NATURAL out as ON) and of WHERE.
+    A LATERAL VIEW is linked to the sources its exploded expression reads, or to all of them when
+    it explodes a constant. VALUES is data the query wrote, linked only by an equality like any
+    other source. A source the first one cannot reach pairs its rows with every row of the
+    others.
     """
     sources = _sources(select)
     if len(sources) < 2:
         return
-    names = [source.alias_or_name for source in sources]
+    names = [_source_name(source) for source in sources]
     edges = [link.sources for link in _where_links(select)]
+    constants = [
+        lateral.alias_or_name
+        for lateral in select.args.get("laterals") or []
+        if lateral.this.find(exp.Column) is None
+    ]
     for join in find_all_in_scope(select, exp.Join):
         written_with_using = bool(join.meta.get(_WRITTEN_WITH_USING))
         earlier = join.parent.args["joins"][: join.index] if join.parent is not None else []
@@ -561,14 +610,14 @@ def _check_linked(select: exp.Select) -> None:
     for left, right in edges:
         neighbours[left].add(right)
         neighbours[right].add(left)
-    reached = {names[0]}
+    reached = {names[0], *constants}
     pending = [names[0]]
     while pending:
         for name in neighbours[pending.pop()] - reached:
             reached.add(name)
             pending.append(name)
     for source in sources:
-        if source.alias_or_name not in reached:
+        if _source_name(source) not in reached:
             raise Refused(
                 f"{_describe_source(source)} is not linked to {_describe_source(sources[0])} "
                 "by an equality between their columns; join it on a key with "
@@ -581,7 +630,20 @@ def _describe_source(source: exp.Expr) -> str:
         return f"LATERAL VIEW {source.alias_or_name}"
     if isinstance(source, exp.Subquery):
         return f"the subquery {source.alias_or_name}"
+    if isinstance(source, exp.Values):
+        return f"the VALUES list {source.alias_or_name}"
     return source.sql(dialect=DIALECT)
+
+
+def _source_name(source: exp.Expr) -> str:
+    """The name a SELECT's columns use for one of its sources: a PIVOT's name, if it has one.
+
+    qualify names every PIVOT and UNPIVOT, and qualifies the pivoted source's columns with it.
+    """
+    pivots = source.args.get("pivots")
+    if pivots and pivots[-1].alias:
+        return pivots[-1].alias
+    return source.alias_or_name
 
 
 def _is_comma_join(join: exp.Join) -> bool:
@@ -595,31 +657,49 @@ def _is_inner_join(join: exp.Join) -> bool:
 
 @dataclass(frozen=True)
 class _Link:
-    """An equality between columns of two different sources of one SELECT."""
+    """An equality between two different sources of one SELECT."""
 
-    equality: exp.EQ
+    equality: exp.EQ | exp.NullSafeEQ
     sources: tuple[str, str]
     """The two sources' names in the query, as the equality's sides name them."""
 
 
 def _link(predicate: exp.Expr, names: set[str], written_with_using: bool = False) -> _Link | None:
-    """The link `predicate` makes, if it is an equality between columns of two of `names`.
+    """The link `predicate` makes, if it is an equality between two of `names`.
+
+    Each side must read columns of exactly one source, and the two sources must differ: a bare
+    column, or an expression over one source's columns such as `trim(a.k)` or `CAST(a.k AS INT)`.
 
     In the ON that qualify writes for a USING or NATURAL join, a side can be the COALESCE of the
     key columns that earlier USING joins merged, such as `COALESCE(a.k, b.k) = c.k`. Those
     sources are linked to each other already, so the side is read as its first column.
     """
-    if not isinstance(predicate, exp.EQ):
+    if not isinstance(predicate, exp.EQ | exp.NullSafeEQ):
         return None
     sides: list[str] = []
     for side in (predicate.this.unnest(), predicate.expression.unnest()):
         if written_with_using and isinstance(side, exp.Coalesce):
             side = side.this
-        if not (isinstance(side, exp.Column) and side.table in names):
+        source = _side_source(side, names)
+        if source is None:
             return None
-        sides.append(side.table)
+        sides.append(source)
     left, right = sides
     return None if left == right else _Link(predicate, (left, right))
+
+
+def _side_source(side: exp.Expr, names: set[str]) -> str | None:
+    """The one source of `names` whose columns a side of an equality reads, if there is one.
+
+    A side holding a subquery reads that subquery's own sources, so it names none of these.
+    """
+    if side.find(exp.Query) is not None:
+        return None
+    tables = {column.table for column in side.find_all(exp.Column)}
+    if len(tables) != 1:
+        return None
+    (table,) = tables
+    return table if table in names else None
 
 
 def _where_links(select: exp.Select) -> list[_Link]:
@@ -627,7 +707,7 @@ def _where_links(select: exp.Select) -> list[_Link]:
     where = select.args.get("where")
     if where is None:
         return []
-    names = {source.alias_or_name for source in _sources(select)}
+    names = {_source_name(source) for source in _sources(select)}
     links = (_link(predicate, names) for predicate in _conjuncts(where.this))
     return [link for link in links if link is not None]
 
@@ -639,8 +719,8 @@ def _join_links(select: exp.Select) -> dict[int, list[exp.Expr]]:
     is an inner join (a comma join, or JOIN without a side). On any other source, the equality
     filters rows the join has already made, so it stays a filter.
     """
-    names = [source.alias_or_name for source in _sources(select)]
-    joins = {join.this.alias_or_name: join for join in find_all_in_scope(select, exp.Join)}
+    names = [_source_name(source) for source in _sources(select)]
+    joins = {_source_name(join.this): join for join in find_all_in_scope(select, exp.Join)}
     links: dict[int, list[exp.Expr]] = {}
     for link in _where_links(select):
         join = joins.get(max(link.sources, key=names.index))
@@ -650,7 +730,7 @@ def _join_links(select: exp.Select) -> dict[int, list[exp.Expr]]:
 
 
 def _sources(select: exp.Select) -> list[exp.Expr]:
-    """The tables, derived tables and LATERAL VIEWs a SELECT reads, in the order written.
+    """The tables, derived tables, VALUES and LATERAL VIEWs a SELECT reads, in the order written.
 
     Only FROM and join targets are sources; a subquery inside a join condition is not.
     """
@@ -684,28 +764,37 @@ def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
     return conjuncts
 
 
-def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
-    """A copy of `tree` with every table and column qualified by sqlglot against `schema`.
-
-    Identifiers come back lower-cased, the way Databricks compares them. qualify rewrites a
-    USING or NATURAL join as ON; such a join is marked in its `meta` first, so the join check
-    can still tell how it was written.
-    """
-    qualified = tree.copy()
-    for join in qualified.find_all(exp.Join):
-        if join.args.get("using") or join.text("method").upper() == "NATURAL":
-            join.meta[_WRITTEN_WITH_USING] = True
-    mapping: dict[str, object] = {
+def _column_types(schema: Schema) -> dict[str, object]:
+    """The schema as sqlglot reads one: every served column is a STRING."""
+    return {
         schema.catalog: {
             schema.schema: {
                 table: dict.fromkeys(columns, "STRING") for table, columns in schema.tables.items()
             }
         }
     }
+
+
+def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
+    """A copy of `tree` with every table and column qualified by sqlglot against `schema`.
+
+    Identifiers come back lower-cased, the way Databricks compares them. qualify rewrites a
+    USING or NATURAL join as ON; such a join is marked in its `meta` first, so the join check
+    can still tell how it was written. `= SOME (SELECT ...)` parses its query bare, which renders
+    as `ANY(SELECT ...)` and parses back inside a subquery; it is put in that subquery first, so
+    a fragment renders the same from the executed SQL.
+    """
+    qualified = tree.copy()
+    for join in qualified.find_all(exp.Join):
+        if join.args.get("using") or join.text("method").upper() == "NATURAL":
+            join.meta[_WRITTEN_WITH_USING] = True
+    for any_ in qualified.find_all(exp.Any):
+        if isinstance(any_.this, exp.Select | exp.SetOperation):
+            any_.set("this", exp.Subquery(this=any_.this))
     return qualify(
         qualified,
         dialect=DIALECT,
-        schema=mapping,
+        schema=_column_types(schema),
         catalog=schema.catalog,
         db=schema.schema,
         validate_qualify_columns=False,
@@ -734,16 +823,22 @@ class _Origin:
 def _date_fragment(column: exp.Column) -> exp.Expr | None:
     """The expression that handles a date column at this reference, if any.
 
-    The column itself when it is grouped, sorted or partitioned on; the comparison when it is
-    compared as written; otherwise the outermost chain of functions and subscripts around it.
+    The column itself when it is grouped (in ROLLUP, CUBE and GROUPING SETS too), sorted,
+    clustered or partitioned on; the comparison when it is compared as written, alone or in a
+    tuple, with its ESCAPE; otherwise the outermost chain of functions and subscripts around it.
     """
-    parent = column.parent
-    if isinstance(parent, exp.Group | exp.Ordered):
+    grouping = column.parent
+    while isinstance(grouping, exp.Rollup | exp.Cube | exp.GroupingSets | exp.Tuple | exp.Paren):
+        grouping = grouping.parent
+    if isinstance(grouping, exp.Group | exp.Ordered | exp.Cluster):
         return column
+    parent = column.parent
     if isinstance(parent, exp.Window) and column.arg_key == "partition_by":
         return column
+    if isinstance(parent, exp.Tuple) and isinstance(parent.parent, _COMPARISONS):
+        parent = parent.parent
     if isinstance(parent, _COMPARISONS):
-        return parent
+        return parent.parent if isinstance(parent.parent, exp.Escape) else parent
     node: exp.Expr = column
     while isinstance(node.parent, exp.Func | exp.Bracket) and not isinstance(
         node.parent, exp.Connector
@@ -781,6 +876,8 @@ class _Extractor:
 
     def run(self) -> Extraction:
         for scope in self.scopes:
+            # A clause on a source comes before the conditions that read the source.
+            self._unmodelled(scope)
             self._joins(scope)
             self._filters(scope)
             self._counting(scope)
@@ -847,7 +944,7 @@ class _Extractor:
     def _code_meanings(self, predicate: exp.Expr) -> None:
         for comparison in find_all_in_scope(predicate, exp.EQ, exp.NEQ, exp.In):
             if isinstance(comparison, exp.In):
-                pairs = [(comparison.this, value) for value in comparison.expressions]
+                pairs = _in_pairs(comparison)
             else:
                 left, right = comparison.this, comparison.expression
                 pairs = [(left, right), (right, left)]
@@ -864,7 +961,7 @@ class _Extractor:
         aggregates = [
             node
             for node in find_all_in_scope(scope.expression, exp.AggFunc)
-            if type(node) in _AGGREGATES
+            if type(node) in _AGGREGATES and not _in_pivot(node)
         ]
         if not aggregates:
             return
@@ -886,7 +983,7 @@ class _Extractor:
     def _dates(self, scope: Scope) -> None:
         for column in find_all_in_scope(scope.expression, exp.Column):
             fragment = _date_fragment(column)
-            if fragment is None:
+            if fragment is None or _in_pivot(column):
                 continue
             origin = self._origin(column)
             if origin is None:
@@ -902,6 +999,16 @@ class _Extractor:
                 else:
                     self._add(Call("date", self._sorted(fragment_origin), self._render(fragment)))
 
+    def _unmodelled(self, scope: Scope) -> None:
+        """Report whole, as not extracted, the clauses no kind of call describes.
+
+        A PIVOT or UNPIVOT names the pivoted source's columns and its own outputs in one clause,
+        which the column resolution here does not model, so no call is read inside it. A
+        TABLESAMPLE reads part of a source's rows.
+        """
+        for clause in find_all_in_scope(scope.expression, exp.Pivot, exp.TableSample):
+            self._unattributed(clause)
+
     # Fan-out: whether the rows an aggregate reads can repeat
 
     def _input_fans_out(self, scope: Scope) -> bool:
@@ -912,13 +1019,17 @@ class _Extractor:
         if select.args.get("laterals"):
             return True
         joins = list(find_all_in_scope(select, exp.Join))
-        if any(self._join_fans_out(scope, join) for join in joins):
+        if any(self._join_fans_out(scope, select, join) for join in joins):
             return True
         from_ = select.args.get("from_")
         nodes = [from_.this] if from_ else []
         nodes += [join.this for join in joins if not join.is_semi_or_anti_join]
+        # An UNPIVOT returns one row per source row for each column it unpivots.
+        pivots = [pivot for node in nodes for pivot in node.args.get("pivots") or []]
+        if any(pivot.args.get("unpivot") for pivot in pivots):
+            return True
         for node in nodes:
-            source = scope.sources.get(node.alias_or_name)
+            source = scope.sources.get(_source_name(node))
             if isinstance(source, Scope) and self._output_fans_out(source):
                 return True
         return False
@@ -936,25 +1047,31 @@ class _Extractor:
             return False
         return self._input_fans_out(scope)
 
-    def _join_fans_out(self, scope: Scope, join: exp.Join) -> bool:
-        """Whether a join can repeat rows: its key is not unique on the joined side."""
+    def _join_fans_out(self, scope: Scope, select: exp.Select, join: exp.Join) -> bool:
+        """Whether a join can repeat rows: its key is not unique on the joined side.
+
+        A key is a bare column of the joined side that `=` equates with an expression over
+        another source, both compared as text: a cast to a number can make two distinct strings
+        equal ('1' and '01'). `<=>` is no key, since it matches every row whose column is NULL.
+        """
         if join.is_semi_or_anti_join:
             return False
-        joined = join.this.alias_or_name
+        joined = _source_name(join.this)
         on = join.args.get("on")
         conditions = _conjuncts(on) if on is not None else []
-        select = scope.expression
-        if _is_inner_join(join) and isinstance(select, exp.Select):
+        if _is_inner_join(join):
             conditions += [link.equality for link in _where_links(select) if joined in link.sources]
+        names = {_source_name(source) for source in _sources(select)}
         keys: list[str] = []
         for condition in conditions:
-            if not isinstance(condition, exp.EQ):
+            link = _link(condition, names)
+            if link is None or not isinstance(condition, exp.EQ) or joined not in link.sources:
                 continue
-            sides = (condition.this, condition.expression)
-            if not all(isinstance(side, exp.Column) for side in sides):
+            sides = (condition.this.unnest(), condition.expression.unnest())
+            if not all(side.is_type(*exp.DataType.TEXT_TYPES) for side in sides):
                 continue
-            for side, other in (sides, sides[::-1]):
-                if side.text("table") == joined and other.text("table") != joined:
+            for side in sides:
+                if isinstance(side, exp.Column) and side.table == joined:
                     keys.append(side.name)
         source = scope.sources.get(joined)
         if source is None or not keys:
@@ -975,7 +1092,9 @@ class _Extractor:
         (expression,) = projected
         group = select.args.get("group")
         if group is not None:
-            return group.expressions == [expression]
+            # GROUPING SETS, CUBE and ROLLUP can return a group more than once.
+            several = any(group.args.get(arg) for arg in ("grouping_sets", "cube", "rollup"))
+            return not several and group.expressions == [expression]
         if select.args.get("distinct"):
             return len(select.expressions) == 1
         if select.args.get("joins") or select.args.get("laterals"):
@@ -1017,6 +1136,10 @@ class _Extractor:
         if isinstance(source.expression, exp.Lateral):
             # Every column of a LATERAL VIEW comes from the expression it explodes.
             return self._fragment_origin(source.expression.this)
+        if isinstance(source.expression, exp.Values):
+            # The values are written into the query; no source column backs them.
+            known = name in source.expression.alias_column_names
+            return _Origin(frozenset(), direct=False) if known else None
         projected = _projections(source, name)
         return None if projected is None else self._projected_origin(projected)
 
@@ -1078,6 +1201,9 @@ class _Extractor:
                 rendered = replacement
             else:
                 copied.replace(replacement)
+        if isinstance(rendered, exp.Pivot):
+            # A PIVOT's name names the source it makes, not the clause.
+            rendered.set("alias", None)
         return rendered.sql(dialect=DIALECT, comments=False)
 
     def _bound_inside(self, column: exp.Column, fragment: exp.Expr) -> bool:
@@ -1099,6 +1225,24 @@ class _Extractor:
     @staticmethod
     def _sorted(origin: _Origin) -> tuple[str, ...]:
         return tuple(sorted(origin.columns))
+
+
+def _in_pairs(comparison: exp.In) -> list[tuple[exp.Expr, exp.Expr]]:
+    """Each value an IN list compares with each expression on its left, position by position.
+
+    The left side is one expression or a tuple; the list is values, tuples, or one VALUES.
+    """
+    left = comparison.this
+    targets = left.expressions if isinstance(left, exp.Tuple) else [left]
+    rows = comparison.expressions
+    if len(rows) == 1 and isinstance(rows[0], exp.Values):
+        rows = rows[0].expressions
+    pairs: list[tuple[exp.Expr, exp.Expr]] = []
+    for row in rows:
+        values = row.expressions if isinstance(row, exp.Tuple) else [row]
+        if len(values) == len(targets):
+            pairs += zip(targets, values, strict=True)
+    return pairs
 
 
 def _find_source(scope: Scope, name: str) -> exp.Table | Scope | None:
@@ -1146,6 +1290,10 @@ def _projections_at(scope: Scope, index: int) -> list[exp.Expr] | None:
 def _join_type(join: exp.Join) -> str:
     words = [join.text("side").lower(), join.text("kind").lower()]
     return " ".join(word for word in words if word and word not in ("inner", "outer")) or "inner"
+
+
+def _in_pivot(node: exp.Expr) -> bool:
+    return any(isinstance(ancestor, exp.Pivot) for ancestor in _ancestors(node))
 
 
 def _ancestors(node: exp.Expr) -> list[exp.Expr]:

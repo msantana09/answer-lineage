@@ -719,6 +719,282 @@ ALLOWED = [
         [],
         id="INTERVAL",
     ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM device d "
+        "JOIN mdrfoi m ON trim(d.MDR_REPORT_KEY) = m.MDR_REPORT_KEY",
+        [
+            join(
+                "TRIM(device.MDR_REPORT_KEY) = mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="join key that is an expression",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM device d "
+        "JOIN mdrfoi m ON CAST(d.MDR_REPORT_KEY AS INT) = m.MDR_REPORT_KEY",
+        [
+            join(
+                "CAST(device.MDR_REPORT_KEY AS INT) = mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="join key compared as a number",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM device d "
+        "JOIN mdrfoi m ON d.MDR_REPORT_KEY <=> m.MDR_REPORT_KEY",
+        [
+            join(
+                "device.MDR_REPORT_KEY IS NOT DISTINCT FROM mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="join key compared with <=>",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM mdrfoi m "
+        "JOIN device d ON COALESCE(m.MDR_REPORT_KEY, m.EVENT_TYPE) = d.MDR_REPORT_KEY",
+        [
+            join(
+                "COALESCE(mdrfoi.MDR_REPORT_KEY, mdrfoi.EVENT_TYPE) = device.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.EVENT_TYPE",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="join key that is a COALESCE over one source",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM device d JOIN (SELECT MDR_REPORT_KEY FROM mdrfoi "
+        "GROUP BY MDR_REPORT_KEY GROUPING SETS ((MDR_REPORT_KEY), (MDR_REPORT_KEY))) AS m "
+        "ON d.MDR_REPORT_KEY = m.MDR_REPORT_KEY",
+        [
+            join(
+                "device.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="join to a subquery grouped by GROUPING SETS",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE, REPORT_SOURCE_CODE, grouping(EVENT_TYPE) AS g, grouping_id() AS gid, "
+        "count(*) AS reports FROM mdrfoi GROUP BY ROLLUP (EVENT_TYPE, REPORT_SOURCE_CODE)",
+        [COUNT_ROWS],
+        [],
+        id="ROLLUP and grouping()",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE, count(*) AS reports FROM mdrfoi "
+        "GROUP BY EVENT_TYPE, REPORT_SOURCE_CODE WITH ROLLUP",
+        [COUNT_ROWS],
+        [],
+        id="WITH ROLLUP",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE, count(*) AS reports FROM mdrfoi "
+        "GROUP BY CUBE (EVENT_TYPE, DATE_RECEIVED)",
+        [date("mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED"), COUNT_ROWS],
+        [],
+        id="CUBE over a date",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE, count(*) AS reports FROM mdrfoi "
+        "GROUP BY GROUPING SETS ((EVENT_TYPE), (DATE_RECEIVED), ())",
+        [date("mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED"), COUNT_ROWS],
+        [],
+        id="GROUPING SETS over a date",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi WHERE DATE_RECEIVED LIKE '%!_%' ESCAPE '!'",
+        [
+            filter_("mdrfoi.DATE_RECEIVED LIKE '%!_%' ESCAPE '!'", "mdrfoi.DATE_RECEIVED"),
+            date("mdrfoi.DATE_RECEIVED LIKE '%!_%' ESCAPE '!'", "mdrfoi.DATE_RECEIVED"),
+            COUNT_ROWS,
+        ],
+        [],
+        id="LIKE ESCAPE",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi "
+        "WHERE MDR_REPORT_KEY = ANY (SELECT MDR_REPORT_KEY FROM device WHERE BRAND_NAME = 'X') "
+        "AND MDR_REPORT_KEY <> ALL (SELECT MDR_REPORT_KEY FROM patient)",
+        [
+            filter_("device.BRAND_NAME = 'X'", "device.BRAND_NAME"),
+            filter_(
+                "mdrfoi.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY AS mdr_report_key "
+                "FROM main.maude.device AS device WHERE device.BRAND_NAME = 'X')",
+                "device.BRAND_NAME",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            filter_(
+                "mdrfoi.MDR_REPORT_KEY <> ALL (SELECT patient.MDR_REPORT_KEY AS mdr_report_key "
+                "FROM main.maude.patient AS patient)",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="ANY and ALL",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi "
+        "WHERE MDR_REPORT_KEY = SOME (SELECT MDR_REPORT_KEY FROM device)",
+        [
+            filter_(
+                "mdrfoi.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY AS mdr_report_key "
+                "FROM main.maude.device AS device)",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="SOME",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi "
+        "WHERE (EVENT_TYPE, REPORT_SOURCE_CODE) IN (('D', 'M'), ('IN', 'P'))",
+        [
+            filter_(
+                "(mdrfoi.EVENT_TYPE, mdrfoi.REPORT_SOURCE_CODE) IN (('D', 'M'), ('IN', 'P'))",
+                "mdrfoi.EVENT_TYPE",
+                "mdrfoi.REPORT_SOURCE_CODE",
+            ),
+            code("mdrfoi.EVENT_TYPE", "D"),
+            code("mdrfoi.REPORT_SOURCE_CODE", "M"),
+            code("mdrfoi.EVENT_TYPE", "IN"),
+            code("mdrfoi.REPORT_SOURCE_CODE", "P"),
+            COUNT_ROWS,
+        ],
+        [],
+        id="tuple IN",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi WHERE (MDR_REPORT_KEY, EVENT_TYPE) IN "
+        "(SELECT MDR_REPORT_KEY, BRAND_NAME FROM device)",
+        [
+            filter_(
+                "(mdrfoi.MDR_REPORT_KEY, mdrfoi.EVENT_TYPE) IN "
+                "(SELECT device.MDR_REPORT_KEY AS mdr_report_key, "
+                "device.BRAND_NAME AS brand_name FROM main.maude.device AS device)",
+                "device.BRAND_NAME",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.EVENT_TYPE",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="tuple IN a subquery",
+    ),
+    pytest.param(
+        "SELECT * FROM (SELECT EVENT_TYPE, REPORT_SOURCE_CODE FROM mdrfoi "
+        "WHERE REPORT_SOURCE_CODE = 'M') PIVOT (count(*) FOR EVENT_TYPE IN ('D', 'IN'))",
+        [
+            filter_("mdrfoi.REPORT_SOURCE_CODE = 'M'", "mdrfoi.REPORT_SOURCE_CODE"),
+            code("mdrfoi.REPORT_SOURCE_CODE", "M"),
+        ],
+        ["PIVOT(COUNT(*) FOR EVENT_TYPE IN ('D', 'IN'))"],
+        id="PIVOT",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM mdrfoi PIVOT (count(*) FOR EVENT_TYPE IN ('D', 'IN')) "
+        "AS p JOIN device d ON p.MDR_REPORT_KEY = d.MDR_REPORT_KEY",
+        [counting("COUNT(*)", fanned_out=True)],
+        [
+            "PIVOT(COUNT(*) FOR EVENT_TYPE IN ('D', 'IN'))",
+            "p.mdr_report_key = device.MDR_REPORT_KEY",
+        ],
+        id="PIVOT joined to a table",
+    ),
+    pytest.param(
+        "SELECT count(*) AS dates FROM "
+        "(SELECT MDR_REPORT_KEY, DATE_RECEIVED, DATE_OF_EVENT FROM mdrfoi) "
+        "UNPIVOT (d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))",
+        [counting("COUNT(*)", fanned_out=True)],
+        ["UNPIVOT(d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))"],
+        id="UNPIVOT",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi TABLESAMPLE (10 PERCENT) WHERE EVENT_TYPE = 'D'",
+        [
+            filter_("mdrfoi.EVENT_TYPE = 'D'", "mdrfoi.EVENT_TYPE"),
+            code("mdrfoi.EVENT_TYPE", "D"),
+            COUNT_ROWS,
+        ],
+        ["TABLESAMPLE (10 PERCENT)"],
+        id="TABLESAMPLE",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE, DATE_RECEIVED FROM mdrfoi "
+        "DISTRIBUTE BY EVENT_TYPE SORT BY DATE_RECEIVED",
+        [date("mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED")],
+        [],
+        id="DISTRIBUTE BY and SORT BY",
+    ),
+    pytest.param(
+        "SELECT EVENT_TYPE FROM mdrfoi CLUSTER BY DATE_RECEIVED",
+        [date("mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED")],
+        [],
+        id="CLUSTER BY",
+    ),
+    pytest.param(
+        "SELECT FOI_TEXT:items[0].kind AS kind FROM foitext WHERE FOI_TEXT:items[*].kind = 'x'",
+        [filter_("foitext.FOI_TEXT:items[*].kind = 'x'", "foitext.FOI_TEXT")],
+        [],
+        id="colon path with subscripts",
+    ),
+    pytest.param(
+        "SELECT count(*) AS rows FROM mdrfoi LATERAL VIEW explode(array('a', 'b')) t AS v",
+        [counting("COUNT(*)", fanned_out=True)],
+        [],
+        id="LATERAL VIEW of a constant",
+    ),
+    pytest.param(
+        "SELECT t.label, count(*) AS reports FROM mdrfoi m "
+        "JOIN (VALUES ('D', 'death'), ('IN', 'injury')) AS t(code, label) "
+        "ON m.EVENT_TYPE = t.code GROUP BY t.label",
+        [
+            join("mdrfoi.EVENT_TYPE = t.code", "mdrfoi.EVENT_TYPE"),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="join to VALUES",
+    ),
+    pytest.param(
+        "SELECT * FROM VALUES ('D', 'death'), ('IN', 'injury') AS t(code, label)",
+        [],
+        [],
+        id="VALUES as the only source",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi WHERE EVENT_TYPE IN (VALUES ('D'), ('IN'))",
+        [
+            filter_("mdrfoi.EVENT_TYPE IN (VALUES ('D'), ('IN'))", "mdrfoi.EVENT_TYPE"),
+            code("mdrfoi.EVENT_TYPE", "D"),
+            code("mdrfoi.EVENT_TYPE", "IN"),
+            COUNT_ROWS,
+        ],
+        [],
+        id="IN VALUES",
+    ),
 ]
 
 
@@ -840,8 +1116,8 @@ def test_executed_sql_names_every_table_fully(sql: str, executed: str):
             "USING or NATURAL JOIN after a comma join",
         ),
         (
-            "SELECT count(*) FROM mdrfoi LATERAL VIEW explode(array('a', 'b')) t AS v",
-            "LATERAL VIEW t is not linked",
+            "SELECT count(*) FROM mdrfoi, (VALUES ('D')) AS t(code)",
+            "the VALUES list t is not linked",
         ),
         ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = ${x}", "parameter"),
         ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = @x", "parameter"),
@@ -854,11 +1130,15 @@ def test_executed_sql_names_every_table_fully(sql: str, executed: str):
         ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = '$\\{x}'", "variable substitution"),
         ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = '\\u0024{x}'", "variable substitution"),
         ("SELECT `${x}` FROM mdrfoi", "variable substitution"),
-        ("SELECT * FROM mdrfoi VERSION AS OF 1", "time travel"),
-        ("SELECT * FROM mdrfoi TABLESAMPLE (10 PERCENT)", "table sample"),
-        ("SELECT * FROM mdrfoi PIVOT (count(*) FOR EVENT_TYPE IN ('D', 'IN'))", "pivot"),
-        ("SELECT * FROM mdrfoi DISTRIBUTE BY EVENT_TYPE", "distribute"),
-        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE IN (VALUES ('D'))", "values"),
+        ("SELECT * FROM mdrfoi VERSION AS OF 1", "reads a table version other than the served"),
+        ("SELECT * FROM mdrfoi TIMESTAMP AS OF '2026-01-01'", "time travel"),
+        ("SELECT * FROM mdrfoi@v1", "time travel"),
+        (
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
+            "WITH RECURSIVE can run without bound",
+        ),
+        ("SELECT any(EVENT_TYPE = 'D') AS has_death FROM mdrfoi", "only before a subquery"),
+        ("SELECT * FROM mdrfoi WHERE EVENT_TYPE = ANY ('D', 'IN')", "only before a subquery"),
         ("SELECT TRANSFORM(*) USING 'sh -c id' AS (out) FROM mdrfoi", "TRANSFORM"),
         (
             "SELECT TRANSFORM(MDR_REPORT_KEY) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' "
