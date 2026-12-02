@@ -367,6 +367,43 @@ ALLOWED = [
         id="inner join keyed in WHERE",
     ),
     pytest.param(
+        "SELECT count(*) AS devices FROM mdrfoi m JOIN device d "
+        "ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY OR m.EVENT_TYPE = d.BRAND_NAME "
+        "WHERE m.MDR_REPORT_KEY = d.MDR_REPORT_KEY",
+        [
+            join(
+                "(mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY "
+                "OR mdrfoi.EVENT_TYPE = device.BRAND_NAME) "
+                "AND mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY",
+                "device.BRAND_NAME",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.EVENT_TYPE",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="OR in ON with a key in WHERE",
+    ),
+    pytest.param(
+        "SELECT count(*) AS devices FROM mdrfoi m JOIN device d "
+        "ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY "
+        "AND d.BRAND_NAME = (SELECT max(BRAND_NAME) FROM device)",
+        [
+            join(
+                "mdrfoi.MDR_REPORT_KEY = d.MDR_REPORT_KEY AND d.BRAND_NAME = "
+                "(SELECT MAX(device.BRAND_NAME) AS _col_0 FROM main.maude.device AS device)",
+                "device.BRAND_NAME",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting("MAX(device.BRAND_NAME)", "device.BRAND_NAME", fanned_out=False),
+            counting("COUNT(*)", fanned_out=True),
+        ],
+        [],
+        id="subquery in ON",
+    ),
+    pytest.param(
         "SELECT count(*) AS devices FROM mdrfoi JOIN device USING (MDR_REPORT_KEY) "
         "JOIN patient USING (MDR_REPORT_KEY)",
         [

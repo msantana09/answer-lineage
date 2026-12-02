@@ -468,7 +468,9 @@ def _check_nodes(tree: exp.Query) -> None:
         if isinstance(node, exp.Func):
             _check_function(node)
             continue
-        name = _CONSTRUCT_NAMES.get(kind) or re.sub(r"(?<!^)(?=[A-Z])", " ", kind.__name__).lower()
+        name = (
+            _CONSTRUCT_NAMES.get(kind) or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind.__name__).lower()
+        )
         written = node.sql(dialect=DIALECT)
         if len(written) > 60:
             written = written[:57] + "..."
@@ -538,10 +540,10 @@ def _check_linked(select: exp.Select) -> None:
         written_with_using = bool(join.meta.get(_WRITTEN_WITH_USING))
         earlier = join.parent.args["joins"][: join.index] if join.parent is not None else []
         if written_with_using and any(_is_comma_join(other) for other in earlier):
-            # Spark reads `a, b JOIN c USING (k)` as `a, (b JOIN c USING (k))`, while qualify
-            # takes k from a; the check would then read another query than the warehouse runs.
+            # In `a, b JOIN c USING (k)` qualify takes k from a, but a comma can bind looser
+            # than JOIN, which takes k from b; the check could read another query than runs.
             raise Refused(
-                "a USING or NATURAL JOIN after a comma join joins only the table just before it; "
+                "a USING or NATURAL JOIN after a comma join can be read two ways; "
                 "write it as JOIN ... ON <column> = <column>"
             )
         on = join.args.get("on")
@@ -650,18 +652,23 @@ def _join_links(select: exp.Select) -> dict[int, list[exp.Expr]]:
 def _sources(select: exp.Select) -> list[exp.Expr]:
     """The tables, derived tables and LATERAL VIEWs a SELECT reads, in the order written.
 
-    `FROM (a, b)` parses as a subquery around its tables; the tables are the sources.
+    Only FROM and join targets are sources; a subquery inside a join condition is not.
     """
     from_ = select.args.get("from_")
-    clauses = [from_, *(select.args.get("joins") or [])] if from_ else []
-    sources: list[exp.Expr] = [
-        node
-        for clause in clauses
-        for node in clause.dfs(prune=lambda node: isinstance(node, exp.Select | exp.SetOperation))
-        if isinstance(node, exp.Table)
-        or (isinstance(node, exp.Subquery) and isinstance(node.this, exp.Query))
-    ]
+    sources = _join_targets(from_.this) if from_ else []
+    for join in select.args.get("joins") or []:
+        sources += _join_targets(join.this)
     return sources + list(select.args.get("laterals") or [])
+
+
+def _join_targets(node: exp.Expr) -> list[exp.Expr]:
+    """A FROM or join target; `FROM (a, b)` parses as a subquery around `a` holding the joins."""
+    if isinstance(node, exp.Subquery) and not isinstance(node.this, exp.Query):
+        node = node.this
+    targets = [node]
+    for join in node.args.get("joins") or []:
+        targets += _join_targets(join.this)
+    return targets
 
 
 def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
@@ -805,7 +812,14 @@ class _Extractor:
                 self._unattributed(on if on is not None else join)
                 continue
             columns = frozenset().union(*(o.columns for o in origins if o is not None))
-            sql = " AND ".join(self._render(condition) for condition in conditions)
+            rendered = [self._render(condition) for condition in conditions]
+            if len(conditions) > 1:
+                # AND binds tighter than OR, so an OR joined to the WHERE links keeps its group.
+                rendered = [
+                    f"({sql})" if isinstance(condition, exp.Or) else sql
+                    for condition, sql in zip(conditions, rendered, strict=True)
+                ]
+            sql = " AND ".join(rendered)
             join_type = "inner" if _is_comma_join(join) else _join_type(join)
             self._add(Call("join", tuple(sorted(columns)), sql, join_type=join_type))
 
