@@ -32,8 +32,10 @@ the guesses can be scored against it afterwards.
 
 ## Status
 
-Phase 1 is under construction. What exists today is the statement check; the gate, ledger and
-receipts come next. Nothing here runs against a warehouse yet.
+Phase 1 is under construction. What exists today is the statement check, the fully qualified SQL
+it hands the warehouse, and call extraction (filters, code meanings, joins, date handling and
+counting, each traced to its source columns); the gate, ledger and receipts come next. Nothing
+here runs against a warehouse yet.
 
 ## Layout
 
