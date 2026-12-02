@@ -34,8 +34,9 @@ the guesses can be scored against it afterwards.
 
 Phase 1 is under construction. What exists today is the statement check, the fully qualified SQL
 it hands the warehouse, and call extraction (filters, code meanings, joins, date handling and
-counting, each traced to its source columns); the gate, ledger and receipts come next. Nothing
-here runs against a warehouse yet.
+counting, each traced to its source columns). The MAUDE loader, a Databricks notebook, loads the
+current-year files as published and writes the table list the check allows and the measured
+profile of every column, the ledger's first entries. The gate and receipts come next.
 
 ## Layout
 
@@ -43,6 +44,9 @@ here runs against a warehouse yet.
 |---|---|
 | `src/answer_lineage/` | The gate's code |
 | `tests/` | Tests |
+| `loader/` | The Databricks notebook that loads MAUDE and measures it |
+| `schema/` | The tables and columns the gate serves, per dataset |
+| `ledger/` | What is known about each column and code value, per dataset |
 | `.env.template` | The settings the gate reads at start |
 
 ## Development
