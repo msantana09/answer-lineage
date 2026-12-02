@@ -8,7 +8,7 @@ DIALECT = "databricks"
 
 # Node types that change data, change the session or run arbitrary commands. A read query never
 # contains one, so any of them anywhere in the tree refuses the statement.
-_REFUSED_NODES: tuple[type[exp.Expression], ...] = (
+_REFUSED_NODES: tuple[type[exp.Expr], ...] = (
     exp.Insert,
     exp.Update,
     exp.Delete,

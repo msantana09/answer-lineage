@@ -15,4 +15,5 @@ receipts/
 
 # Editor and tool state
 .artifacts/
+.claude/worktrees/
 .DS_Store
