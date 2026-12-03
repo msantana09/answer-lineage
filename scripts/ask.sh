@@ -8,6 +8,12 @@
 # ANSWER_LINEAGE_GATE_PORT from .env, ANSWER_LINEAGE_CLAUDE_TOKEN from .env.secrets, both at the
 # checkout's root. Neither file is sourced. The token reaches Claude only through the environment,
 # which gate.json reads into the Authorization header.
+#
+# A run_query call sends nothing until its answer is ready: the query and its date what-ifs, each
+# up to 300 seconds on the warehouse, with no bound on how many what-ifs a query gets. Claude Code
+# aborts an HTTP tool call after 60 seconds without a first byte and after 5 minutes idle unless
+# the server's entry sets `timeout`, which raises both; gate.json sets it to Claude Code's own
+# default tool limit, about 28 hours, so neither cuts a gate call short.
 set -euo pipefail
 
 if [[ $# -ne 1 || -z $1 ]]; then
@@ -47,10 +53,6 @@ fi
 
 ANSWER_LINEAGE_RUN_ID="ask-$(date -u +%Y%m%dT%H%M%SZ)"
 export ANSWER_LINEAGE_RUN_ID
-# The gate gives each warehouse statement 300 seconds and, after the query, runs one what-if
-# statement for each group of date calls it can swap. This covers the query and one what-if; a
-# query with two or more such groups can run past it.
-export MCP_TOOL_TIMEOUT=660000
 
 events=$(mktemp)
 trap 'rm -f "$events"' EXIT
