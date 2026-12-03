@@ -14,12 +14,13 @@ import argparse
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, computed_field
 from sqlglot import exp
-from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
 
 from answer_lineage.calls import (
     Call,
@@ -28,6 +29,7 @@ from answer_lineage.calls import (
     check_statement,
     executed_sql,
     extract_calls,
+    returns_aggregates,
 )
 from answer_lineage.ledger import Ledger, Row, load_ledger, load_schema
 
@@ -35,6 +37,9 @@ EntryKind = Literal["filter", "code exists", "code meaning", "join", "date", "co
 
 RAW_ROWS = "raw rows: whatever the agent does with them next is not on this receipt"
 NOTHING_ON_RECORD = "nothing on record"
+REPEATED_ROWS = (
+    "what one row counted stands for, when a join, LATERAL VIEW, explode or UNPIVOT repeats rows"
+)
 NOT_RUN = "not run: this command checks the query and lists its calls; it returns no answer."
 
 # The markers around a result set. A value cannot hold either one once enveloped: `envelope`
@@ -69,6 +74,9 @@ class Entry(BaseModel):
     columns: tuple[str, ...]
     backing: tuple[Backing, ...]
     missing: tuple[str, ...]
+    fanned_out: bool | None
+    """For counting: whether a join, LATERAL VIEW, explode or UNPIVOT can repeat the rows it
+    counts; None for the other kinds."""
 
     @computed_field
     @property
@@ -117,7 +125,7 @@ def build_receipt(
             entry for call in extraction.calls for entry in _entries(call, schema, ledger)
         ),
         not_extracted=extraction.not_extracted,
-        raw_rows=not _aggregates(traverse_scope(tree)[-1]),
+        raw_rows=not returns_aggregates(tree),
     )
 
 
@@ -126,21 +134,25 @@ def _entries(call: Call, schema: Schema, ledger: Ledger) -> list[Entry]:
 
     - A code meaning gives two entries. First code exists: is the value one the coded column
       holds? It is backed by the measured row on `table.COLUMN = 'value'`, matched on the value
-      as written. Then code meaning, backed only by a row on that subject that states what the
-      value means, of any kind but measured.
+      as written. A number is no value of a text column as written, so it has no such row. Then
+      code meaning, backed only by a row on that subject that states what the value means, of
+      any kind but measured.
     - A filter or date call is backed by the column row of every source column it rests on.
-    - A join is backed by a key coverage row between two of its columns, in either direction,
-      and shows each column's row.
+    - A join is backed by each column's row and, when it joins two or more columns, by a key
+      coverage row between two of them, in either direction.
     - A counting call is backed by the column rows of its argument and the key column rows
-      (those with a `unique` mark) of each table whose rows it counts.
+      (those with a `unique` mark) of each table whose rows it counts. When the rows it counts
+      can repeat, no row on record says what one of them stands for.
     """
     if call.kind == "code meaning":
         (column,) = call.columns
         if call.value is None:
-            raise ValueError(f"a code meaning call without a value: {call}")
-        quoted = call.value.replace("'", "''")
-        subject = f"{column} = '{quoted}'"
-        rows = ledger.about(subject)
+            subject = f"{column} = {call.sql}"
+            rows: Sequence[Row] = ()
+        else:
+            quoted = call.value.replace("'", "''")
+            subject = f"{column} = '{quoted}'"
+            rows = ledger.about(subject)
         measured = [row for row in rows if row.kind == "measured"]
         stated = [row for row in rows if row.kind != "measured"]
         return [
@@ -164,7 +176,7 @@ def _entries(call: Call, schema: Schema, ledger: Ledger) -> list[Entry]:
             for row in ledger.about(f"{child} -> {parent}")
         ]
         rows, missing = _column_rows(call.columns, ledger)
-        if not coverage:
+        if not coverage and len(call.columns) > 1:
             missing.insert(0, f"key coverage between {' and '.join(call.columns)}")
         return [_entry("join", call, coverage + rows, missing)]
     rows, missing = _column_rows(call.columns, ledger)
@@ -178,6 +190,8 @@ def _entries(call: Call, schema: Schema, ledger: Ledger) -> list[Entry]:
         rows += [row for row in keys if row not in rows]
         if not keys:
             missing.append(f"the key columns of {table}")
+    if call.fanned_out:
+        missing.append(REPEATED_ROWS)
     return [_entry("counting", call, rows, missing)]
 
 
@@ -192,31 +206,13 @@ def _entry(kind: EntryKind, call: Call, rows: Sequence[Row], missing: Sequence[s
         Backing(subject=row.subject, kind=row.kind, statement=row.statement) for row in rows
     )
     return Entry(
-        kind=kind, sql=call.sql, columns=call.columns, backing=backing, missing=tuple(missing)
+        kind=kind,
+        sql=call.sql,
+        columns=call.columns,
+        backing=backing,
+        missing=tuple(missing),
+        fanned_out=call.fanned_out,
     )
-
-
-def _aggregates(scope: Scope) -> bool:
-    """Whether each row a scope returns is an aggregate over a group of the rows it reads.
-
-    A SELECT's rows are when its select list holds an aggregate outside a window, or when it
-    reads one CTE or subquery whose rows are, with no join or LATERAL VIEW. A set operation's
-    rows are when every branch's are.
-    """
-    expression = scope.expression
-    if isinstance(expression, exp.SetOperation):
-        return all(_aggregates(branch) for branch in scope.set_operation_scopes)
-    if not isinstance(expression, exp.Select):
-        return False
-    for projection in expression.expressions:
-        for aggregate in find_all_in_scope(projection, exp.AggFunc):
-            if not isinstance(aggregate.find_ancestor(exp.Window, exp.Select), exp.Window):
-                return True
-    from_ = expression.args.get("from_")
-    if from_ is None or expression.args.get("joins") or expression.args.get("laterals"):
-        return False
-    source = scope.sources.get(from_.this.alias_or_name)
-    return isinstance(source, Scope) and _aggregates(source)
 
 
 def render_text(receipt: Receipt) -> str:
@@ -254,10 +250,23 @@ def envelope(rows: Sequence[Mapping[str, Any]]) -> str:
 
     MAUDE text is written by outside parties and can hold anything, instructions included. Every
     `<` in the rows is written as the JSON escape \\u003c, which reads back as `<`, so no value
-    can write the closing marker and end the envelope early.
+    can write the closing marker and end the envelope early. A date or timestamp is written in
+    ISO 8601 and a decimal as its exact digits, both as JSON strings.
     """
-    body = [json.dumps(dict(row), ensure_ascii=False).replace("<", "\\u003c") for row in rows]
+    body = [
+        json.dumps(dict(row), ensure_ascii=False, default=_json_text).replace("<", "\\u003c")
+        for row in rows
+    ]
     return "\n".join([UNTRUSTED_OPEN, *body, UNTRUSTED_CLOSE])
+
+
+def _json_text(value: object) -> str:
+    """A result value that JSON has no type for, as text."""
+    if isinstance(value, date):  # a datetime is a date too
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError(f"a result value of type {type(value).__name__} has no JSON form")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

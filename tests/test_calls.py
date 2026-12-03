@@ -962,7 +962,7 @@ ALLOWED = [
         "SELECT count(*) AS dates FROM "
         "(SELECT MDR_REPORT_KEY, DATE_RECEIVED, DATE_OF_EVENT FROM mdrfoi) "
         "UNPIVOT (d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))",
-        [count_rows(fanned_out=True)],
+        [count_rows("mdrfoi", fanned_out=True)],
         ["UNPIVOT(d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))"],
         id="UNPIVOT",
     ),
@@ -1363,6 +1363,210 @@ ALLOWED = [
         ],
         [],
         id="an aggregate over an aggregate without GROUP BY",
+    ),
+    pytest.param(
+        "SELECT count(*) AS reports FROM mdrfoi WHERE EVENT_TYPE = 0",
+        [
+            filter_("mdrfoi.EVENT_TYPE = 0", "mdrfoi.EVENT_TYPE"),
+            Call("code meaning", ("mdrfoi.EVENT_TYPE",), "0"),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a number compared with a coded column",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT * FROM device) JOIN (SELECT * FROM device) "
+        "USING (MDR_REPORT_KEY)",
+        [
+            join("USING (MDR_REPORT_KEY)", "device.MDR_REPORT_KEY"),
+            count_rows("device", fanned_out=True),
+        ],
+        [],
+        id="USING join of two unnamed subqueries",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT MDR_REPORT_KEY, BRAND_NAME FROM device) "
+        "NATURAL JOIN (SELECT MDR_REPORT_KEY, BRAND_NAME FROM device)",
+        [
+            join(
+                "USING (MDR_REPORT_KEY, BRAND_NAME)",
+                "device.BRAND_NAME",
+                "device.MDR_REPORT_KEY",
+            ),
+            count_rows("device", fanned_out=True),
+        ],
+        [],
+        id="NATURAL join of two unnamed subqueries",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT substr(DATE_RECEIVED, 7, 4) AS y FROM mdrfoi) "
+        "JOIN (SELECT substr(DATE_OF_EVENT, 7, 4) AS y FROM mdrfoi) USING (y)",
+        [
+            join("USING (y)", "mdrfoi.DATE_OF_EVENT", "mdrfoi.DATE_RECEIVED"),
+            date("SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)", "mdrfoi.DATE_RECEIVED"),
+            date("SUBSTRING(mdrfoi.DATE_OF_EVENT, 7, 4)", "mdrfoi.DATE_OF_EVENT"),
+            date("USING (y)", "mdrfoi.DATE_OF_EVENT", "mdrfoi.DATE_RECEIVED"),
+            count_rows("mdrfoi", fanned_out=True),
+        ],
+        [],
+        id="USING join of two unnamed subqueries on different date columns",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM ("
+        "SELECT y FROM (SELECT substr(DATE_RECEIVED, 7, 4) AS y FROM mdrfoi) WHERE y <> '2025' "
+        "UNION ALL "
+        "SELECT y FROM (SELECT substr(DATE_RECEIVED, 1, 4) AS y FROM mdrfoi) WHERE y <> '2025'"
+        ") AS u",
+        [
+            filter_("y <> '2025'", "mdrfoi.DATE_RECEIVED"),
+            filter_("y <> '2025'", "mdrfoi.DATE_RECEIVED"),
+            date("SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)", "mdrfoi.DATE_RECEIVED"),
+            date("y <> '2025'", "mdrfoi.DATE_RECEIVED"),
+            date("SUBSTRING(mdrfoi.DATE_RECEIVED, 1, 4)", "mdrfoi.DATE_RECEIVED"),
+            date("y <> '2025'", "mdrfoi.DATE_RECEIVED"),
+            count_rows("mdrfoi", fanned_out=False),
+        ],
+        [],
+        id="the same filter on two unnamed subqueries",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM mdrfoi WHERE EXISTS (SELECT *, "
+        "(SELECT max(BRAND_NAME) FROM device) AS b FROM patient p "
+        "WHERE p.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY)",
+        [
+            filter_(
+                "patient.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+            ),
+            filter_(
+                "EXISTS(SELECT *, (SELECT MAX(device.BRAND_NAME) FROM device) AS b "
+                "FROM patient AS p WHERE p.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY)",
+                "device.BRAND_NAME",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+                "patient.PATIENT_SEQUENCE_NUMBER",
+                "patient.SEQUENCE_NUMBER_OUTCOME",
+            ),
+            counting(
+                "MAX(device.BRAND_NAME)",
+                "device.BRAND_NAME",
+                fanned_out=False,
+                tables=("device",),
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a starred select list with a subquery",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM mdrfoi WHERE EXISTS (SELECT *, "
+        "CASE WHEN p.MDR_REPORT_KEY = SOME (SELECT MDR_REPORT_KEY FROM device) THEN 1 END AS f "
+        "FROM patient p WHERE p.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY)",
+        [
+            filter_(
+                "patient.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+            ),
+            filter_(
+                "EXISTS(SELECT *, "
+                "CASE WHEN p.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY FROM device) "
+                "THEN 1 END AS f FROM patient AS p WHERE p.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY)",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+                "patient.MDR_REPORT_KEY",
+                "patient.PATIENT_SEQUENCE_NUMBER",
+                "patient.SEQUENCE_NUMBER_OUTCOME",
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a starred select list with SOME",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM mdrfoi m WHERE EXISTS "
+        "(SELECT *, m.EVENT_TYPE AS e FROM device d WHERE d.MDR_REPORT_KEY = m.MDR_REPORT_KEY)",
+        [
+            filter_(
+                "device.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            filter_(
+                "EXISTS(SELECT *, mdrfoi.EVENT_TYPE AS e FROM device AS d "
+                "WHERE d.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY)",
+                "device.BRAND_NAME",
+                "device.DEVICE_REPORT_PRODUCT_CODE",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.EVENT_TYPE",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a starred select list with an outer column",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM "
+        "(SELECT MDR_REPORT_KEY FROM foitext EXCEPT ALL SELECT MDR_REPORT_KEY FROM mdrfoi) AS t",
+        [count_rows("foitext", fanned_out=False)],
+        [],
+        id="EXCEPT ALL counts the rows of its first branch",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT MDR_REPORT_KEY FROM mdrfoi EXCEPT ALL "
+        "SELECT explode(array(MDR_REPORT_KEY, EVENT_TYPE)) AS k FROM mdrfoi) AS t",
+        [count_rows("mdrfoi", fanned_out=False)],
+        [],
+        id="EXCEPT ALL repeats no row its second branch repeats",
+    ),
+    pytest.param(
+        "WITH s AS (SELECT MDR_REPORT_KEY, DATE_RECEIVED, DATE_OF_EVENT FROM mdrfoi) "
+        "SELECT count(*) AS dates FROM s UNPIVOT (d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))",
+        [count_rows("mdrfoi", fanned_out=True)],
+        ["UNPIVOT(d FOR which IN (date_received, date_of_event))"],
+        id="UNPIVOT of a CTE",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT sum(count(*)) OVER () AS total FROM mdrfoi) AS t",
+        [
+            counting("SUM(COUNT(*)) OVER ()", fanned_out=False, tables=("mdrfoi",)),
+            count_rows("mdrfoi", fanned_out=False),
+            count_rows(fanned_out=False),
+        ],
+        [],
+        id="a window over an aggregate groups the rows",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT count(*) AS c FROM mdrfoi m "
+        "JOIN foitext f ON m.MDR_REPORT_KEY = f.MDR_REPORT_KEY) AS t",
+        [
+            join(
+                "mdrfoi.MDR_REPORT_KEY = foitext.MDR_REPORT_KEY",
+                "foitext.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            count_rows("foitext", "mdrfoi", fanned_out=True),
+            count_rows(fanned_out=False),
+        ],
+        [],
+        id="an aggregate without GROUP BY over a join returns one row",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM (SELECT f.MDR_REPORT_KEY FROM mdrfoi m "
+        "JOIN foitext f ON m.MDR_REPORT_KEY = f.MDR_REPORT_KEY "
+        "UNION SELECT MDR_REPORT_KEY FROM device) AS t",
+        [
+            join(
+                "mdrfoi.MDR_REPORT_KEY = foitext.MDR_REPORT_KEY",
+                "foitext.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            count_rows(fanned_out=False),
+        ],
+        [],
+        id="UNION removes the rows a join repeated",
     ),
 ]
 

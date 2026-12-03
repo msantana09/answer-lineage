@@ -4,7 +4,7 @@
 tables. `executed_sql` regenerates a checked tree with every table fully qualified, so the
 warehouse resolves exactly the names that were checked. `extract_calls` lists the judgment calls
 the query makes (filters, code meanings, joins, date handling, counting), read from the parsed
-tree only.
+tree only, and `returns_aggregates` whether the rows it returns are aggregates over groups.
 """
 
 import re
@@ -17,6 +17,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
@@ -78,7 +79,8 @@ class Call:
     join_type: str | None = None
     """For a join: `inner`, `left`, `right`, `full`, `left semi`, `left anti`."""
     value: str | None = None
-    """For a code meaning: the code value compared with the coded column."""
+    """For a code meaning: the code value compared with the coded column, when it is written as a
+    string. None when it is written as a number, which no value of a text column is as written."""
     fanned_out: bool | None = None
     """For counting: whether a join, LATERAL VIEW or UNPIVOT can repeat the rows it reads.
 
@@ -90,9 +92,9 @@ class Call:
     """For counting: the served tables whose rows the aggregate reads, sorted.
 
     They are followed into each CTE, subquery and set operation branch that returns the rows it
-    reads, and not into one that groups or removes duplicates (GROUP BY, an aggregate outside a
-    window, DISTINCT, UNION), whose rows are no longer a table's own. The target of a SEMI or ANTI
-    join only filters rows.
+    reads, and not into one that groups or removes duplicates (see `_groups`; UNION, a PIVOT),
+    whose rows are no longer a table's own. The target of a SEMI or ANTI join, and the second
+    branch of an EXCEPT, only remove rows.
     """
 
 
@@ -362,9 +364,12 @@ _WRITTEN_NAME = "written_name"
 # one qualify made.
 _WRITTEN_TABLE_ALIAS = "written_table_alias"
 
-# The `meta` key that holds the select list a SELECT was written with, when it holds a star that
-# qualify expands into the names it gives the source's columns.
+# The `meta` key that holds the stars of a select list written with one, which qualify expands
+# into the names it gives the source's columns: each star as written, in its place, and None in
+# the place of each other projection. Those are marked with `_WRITTEN_PROJECTION`, so that they
+# can be told apart from the projections a star expands into.
 _WRITTEN_SELECTS = "written_selects"
+_WRITTEN_PROJECTION = "written_projection"
 
 # The functions a join key can be written under: each maps the column's distinct values to
 # values that are still mostly distinct, so an equality between two of them still pairs rows by
@@ -474,6 +479,49 @@ def extract_calls(tree: exp.Query, schema: Schema, profile: Profile) -> Extracti
     except OptimizeError:
         return Extraction(calls=(), not_extracted=(tree.sql(dialect=DIALECT, comments=False),))
     return _Extractor(schema, profile, scopes).run()
+
+
+def returns_aggregates(tree: exp.Query) -> bool:
+    """Whether each row a checked query returns is an aggregate over a group of the rows it reads.
+
+    Names are compared without regard to case, as Databricks compares them.
+    """
+    return _aggregates(traverse_scope(normalize_identifiers(tree.copy(), dialect=DIALECT))[-1])
+
+
+def _aggregates(scope: Scope) -> bool:
+    """Whether each row a scope returns is an aggregate over a group of the rows it reads.
+
+    A SELECT's rows are when it groups the rows it reads (see `_groups`), unless its select list
+    explodes them again; or, with no LATERAL VIEW, when every source it reads rows from is a
+    PIVOT, or a CTE or subquery whose rows are. A set operation's rows are when it removes
+    duplicates, or when the rows of every branch it returns rows from are.
+    """
+    expression = scope.expression
+    if isinstance(expression, exp.SetOperation):
+        if expression.args.get("distinct"):
+            return True
+        return all(_aggregates(branch) for branch in _row_branches(scope))
+    if not isinstance(expression, exp.Select):
+        return False
+    if any(projection.find(exp.Explode, exp.Posexplode) for projection in expression.expressions):
+        return False
+    if _groups(expression):
+        return True
+    if not expression.args.get("from_") or expression.args.get("laterals"):
+        return False
+    filtering = {
+        id(join.this)
+        for join in find_all_in_scope(expression, exp.Join)
+        if join.is_semi_or_anti_join
+    }
+    for node in _sources(expression):
+        if id(node) in filtering or _pivoted(node):
+            continue
+        source = _source(scope, node)
+        if not (isinstance(source, Scope) and _aggregates(source)):
+            return False
+    return True
 
 
 def _schema_table_references(tree: exp.Query) -> list[exp.Table]:
@@ -904,7 +952,13 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
         table_alias.meta[_WRITTEN_TABLE_ALIAS] = table_alias.copy()
     for select in qualified.find_all(exp.Select):
         if any(projection.is_star for projection in select.expressions):
-            select.meta[_WRITTEN_SELECTS] = [projection.copy() for projection in select.expressions]
+            select.meta[_WRITTEN_SELECTS] = [
+                projection.copy() if projection.is_star else None
+                for projection in select.expressions
+            ]
+            for projection in select.expressions:
+                if not projection.is_star:
+                    projection.meta[_WRITTEN_PROJECTION] = True
     for any_ in qualified.find_all(exp.Any):
         if isinstance(any_.this, exp.Select | exp.SetOperation):
             any_.set("this", exp.Subquery(this=any_.this))
@@ -1002,7 +1056,10 @@ class _Extractor:
         }
         self.cte_names = {cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)}
         self.origins: dict[int, _Origin | None] = {}
-        self.calls: dict[CallKind, list[Call]] = {kind: [] for kind in get_args(CallKind)}
+        # Each call, under the call and the qualified SQL of the fragment it was read from.
+        self.calls: dict[CallKind, dict[tuple[Call, str], Call]] = {
+            kind: {} for kind in get_args(CallKind)
+        }
         self.not_extracted: list[str] = []
         self.unattributed: set[int] = set()
         self.join_links: set[int] = set()
@@ -1015,8 +1072,8 @@ class _Extractor:
             self._filters(scope)
             self._counting(scope)
             self._dates(scope)
-        calls = [call for kind in get_args(CallKind) for call in self.calls[kind]]
-        return Extraction(tuple(dict.fromkeys(calls)), tuple(dict.fromkeys(self.not_extracted)))
+        calls = [call for kind in get_args(CallKind) for call in self.calls[kind].values()]
+        return Extraction(tuple(calls), tuple(dict.fromkeys(self.not_extracted)))
 
     # The five kinds of call
 
@@ -1051,7 +1108,7 @@ class _Extractor:
                 ]
             sql = " AND ".join(rendered)
             join_type = "inner" if _is_comma_join(join) else _join_type(join)
-            self._add(Call("join", tuple(sorted(columns)), sql, join_type=join_type))
+            self._add(Call("join", tuple(sorted(columns)), sql, join_type=join_type), join)
 
     def _filters(self, scope: Scope) -> None:
         select = scope.expression
@@ -1071,7 +1128,7 @@ class _Extractor:
             if origin is None:
                 self._unattributed(predicate)
             elif origin.columns:
-                self._add(Call("filter", self._sorted(origin), self._render(predicate)))
+                self._add(Call("filter", self._sorted(origin), self._render(predicate)), predicate)
                 self._code_meanings(predicate)
 
     def _code_meanings(self, predicate: exp.Expr) -> None:
@@ -1088,7 +1145,8 @@ class _Extractor:
                 name = None if origin is None else origin.column
                 if name is not None and name in self.profile.coded:
                     sql = value.sql(dialect=DIALECT)
-                    self._add(Call("code meaning", (name,), sql, value=value.name))
+                    written = value.name if value.is_string else None
+                    self._add(Call("code meaning", (name,), sql, value=written), comparison)
 
     def _counting(self, scope: Scope) -> None:
         aggregates = [
@@ -1115,7 +1173,7 @@ class _Extractor:
                 call = Call(
                     "counting", self._sorted(origin), sql, fanned_out=fanned_out, tables=tables
                 )
-                self._add(call)
+                self._add(call, fragment)
 
     def _dates(self, scope: Scope) -> None:
         for column in find_all_in_scope(scope.expression, exp.Column):
@@ -1141,7 +1199,8 @@ class _Extractor:
                 if fragment_origin is None:
                     self._unattributed(fragment)
                 else:
-                    self._add(Call("date", self._sorted(fragment_origin), self._render(fragment)))
+                    call = Call("date", self._sorted(fragment_origin), self._render(fragment))
+                    self._add(call, fragment)
 
     def _unmodelled(self, scope: Scope) -> None:
         """Report whole, as not extracted, the clauses no kind of call describes.
@@ -1159,7 +1218,7 @@ class _Extractor:
         """The served tables whose rows a scope reads (see `Call.tables`)."""
         expression = scope.expression
         if isinstance(expression, exp.SetOperation):
-            branches = scope.set_operation_scopes
+            branches = _row_branches(scope)
             return set().union(*(self._passed_tables(branch) for branch in branches))
         if not isinstance(expression, exp.Select):
             return set()
@@ -1170,7 +1229,10 @@ class _Extractor:
         }
         tables: set[str] = set()
         for node in _sources(expression):
-            source = scope.sources.get(_source_name(node))
+            if _pivoted(node):
+                # A PIVOT returns a row per group of the rows it reads.
+                continue
+            source = _source(scope, node)
             if isinstance(source, exp.Table) and id(node) not in filtering:
                 name = self.schema.table_name(source.name)
                 if name is not None:
@@ -1182,12 +1244,10 @@ class _Extractor:
     def _passed_tables(self, scope: Scope) -> set[str]:
         """The served tables whose rows a CTE, subquery or branch returns as it read them."""
         expression = scope.expression
-        if expression.args.get("group") or expression.args.get("distinct"):
+        if isinstance(expression, exp.Select) and _groups(expression):
             return set()
-        # An aggregate outside a window returns a row per group, as GROUP BY does.
-        for aggregate in find_all_in_scope(expression, exp.AggFunc):
-            if not isinstance(aggregate.find_ancestor(exp.Window, exp.Select), exp.Window):
-                return set()
+        if isinstance(expression, exp.SetOperation) and expression.args.get("distinct"):
+            return set()
         return self._counted_tables(scope)
 
     def _input_fans_out(self, scope: Scope) -> bool:
@@ -1208,26 +1268,30 @@ class _Extractor:
         if any(pivot.args.get("unpivot") for pivot in pivots):
             return True
         for node in nodes:
-            source = scope.sources.get(_source_name(node))
+            # A PIVOT returns a row per group, so the rows of its source cannot repeat in it.
+            source = None if _pivoted(node) else _source(scope, node)
             if isinstance(source, Scope) and self._output_fans_out(source):
                 return True
         return False
 
     def _output_fans_out(self, scope: Scope) -> bool:
         """Whether the rows a scope returns can repeat what it read. Grouping restarts the count,
-        but an explode in the select list returns a row per element after any grouping."""
+        as removing duplicates does, but an explode in the select list returns a row per element
+        after any grouping."""
         expression = scope.expression
         if isinstance(expression, exp.Lateral):
             return True
         if isinstance(expression, exp.SetOperation):
-            return any(self._output_fans_out(branch) for branch in scope.set_operation_scopes)
+            if expression.args.get("distinct"):
+                return False
+            return any(self._output_fans_out(branch) for branch in _row_branches(scope))
         if not isinstance(expression, exp.Select):
             return False
         if any(
             projection.find(exp.Explode, exp.Posexplode) for projection in expression.expressions
         ):
             return True
-        if expression.args.get("group") or expression.args.get("distinct"):
+        if _groups(expression):
             return False
         return self._input_fans_out(scope)
 
@@ -1396,9 +1460,11 @@ class _Extractor:
         The names qualify made are left out, so the fragment reads as the query wrote it: the
         aliases qualify gives tables, unnamed subqueries, VALUES and outputs, the qualifiers that
         name them, and the catalog and schema of a served table, kept only where a CTE has the
-        table's name. An alias qualify renamed gets its written name back, a select list written
-        with a star is written so again, and an ORDER BY that named an unnamed output by its
-        position does so again.
+        table's name. An alias qualify renamed gets its written name back, the stars of a select
+        list written with one are written so again, and an ORDER BY that named an unnamed output
+        by its position does so again. The ON qualify writes for a join written with USING or
+        NATURAL is written as USING with the columns it joins on when it names a source by a name
+        qualify made, since its two sides would read alike without that name.
         """
         rendered = fragment.copy()
         pairs = list(zip(fragment.walk(), rendered.walk(), strict=True))
@@ -1414,6 +1480,7 @@ class _Extractor:
                 table, name = source.split(".")
                 sources[id(original)] = (table, name)
                 qualifiers.setdefault(table, set()).add(original.table)
+        made_qualifier_left_out = False
         for original, copied in columns:
             if id(original) in sources:
                 table, name = sources[id(original)]
@@ -1421,10 +1488,13 @@ class _Extractor:
                     table = original.table
                     if name.lower() != original.name.lower():
                         name = original.name
-                replacement = exp.column(name, self._written_qualifier(table))
+                qualifier = self._written_qualifier(table)
+                made_qualifier_left_out |= qualifier is None
+                replacement = exp.column(name, qualifier)
             elif (position := _output_position(original)) is not None:
                 replacement = exp.Literal.number(position)
             elif original.table and self._written_qualifier(original.table) is None:
+                made_qualifier_left_out = True
                 replacement = exp.column(original.name)
             else:
                 continue
@@ -1444,14 +1514,31 @@ class _Extractor:
             elif isinstance(copied, exp.Table) and copied.name.lower() not in self.cte_names:
                 copied.set("catalog", None)
                 copied.set("db", None)
-        # Last, as it replaces whole select lists the passes above walk into.
+        # Last, as it replaces whole select lists the passes above walk into: each star is put
+        # back in place of the projections qualify expanded it into, and the projections written
+        # beside it keep their place, rendered as above.
         for original, copied in pairs:
             written_selects = original.meta.get(_WRITTEN_SELECTS)
             if written_selects is not None:
-                copied.set("expressions", [projection.copy() for projection in written_selects])
+                written = iter(
+                    rendered_projection
+                    for projection, rendered_projection in zip(
+                        original.expressions, copied.expressions, strict=True
+                    )
+                    if _written_projection(projection)
+                )
+                copied.set(
+                    "expressions",
+                    [next(written) if star is None else star.copy() for star in written_selects],
+                )
         if isinstance(rendered, exp.Pivot):
             # A PIVOT's name names the source it makes, not the clause.
             rendered.set("alias", None)
+        if made_qualifier_left_out and _in_using_on(fragment):
+            # qualify writes each equality of such an ON with the joined source's column on the
+            # right.
+            joined = [equality.expression for equality in _conjuncts(rendered)]
+            return f"USING ({', '.join(column.sql(dialect=DIALECT) for column in joined)})"
         return rendered.sql(dialect=DIALECT, comments=False)
 
     def _written_qualifier(self, name: str) -> str | None:
@@ -1467,8 +1554,15 @@ class _Extractor:
         declared = binding.expression
         return declared is fragment or any(node is fragment for node in _ancestors(declared))
 
-    def _add(self, call: Call) -> None:
-        self.calls[call.kind].append(call)
+    def _add(self, call: Call, fragment: exp.Expr) -> None:
+        """Add a call unless it was added already from the same sources.
+
+        Two equal calls are one only when the fragments they were read from are equal as
+        qualified, with the names qualify gave unnamed sources: the rendered SQL leaves those
+        names out, so the same condition on two unnamed subqueries renders alike.
+        """
+        key = (call, fragment.sql(dialect=DIALECT, comments=False))
+        self.calls[call.kind].setdefault(key, call)
 
     def _unattributed(self, fragment: exp.Expr) -> None:
         self.unattributed.add(id(fragment))
@@ -1556,6 +1650,28 @@ def _output_position(column: exp.Column) -> int | None:
     return None
 
 
+def _written_projection(projection: exp.Expr) -> bool:
+    """Whether a projection of a starred select list was written, not expanded from a star; qualify
+    may have put a written one inside an alias of its own."""
+    return _WRITTEN_PROJECTION in projection.meta or (
+        isinstance(projection, exp.Alias) and _WRITTEN_PROJECTION in projection.this.meta
+    )
+
+
+def _in_using_on(fragment: exp.Expr) -> bool:
+    """Whether a fragment is, or is part of, the ON qualify wrote for a join written with USING or
+    NATURAL."""
+    node = fragment
+    while node.parent is not None and not isinstance(node.parent, exp.Join):
+        node = node.parent
+    join = node.parent
+    return (
+        isinstance(join, exp.Join)
+        and node.arg_key == "on"
+        and bool(join.meta.get(_WRITTEN_WITH_USING))
+    )
+
+
 def _join_type(join: exp.Join) -> str:
     side, kind = join.text("side").lower(), join.text("kind").lower()
     if kind in ("semi", "anti") and not side:
@@ -1573,6 +1689,56 @@ def _in_condition(column: exp.Column, fragment: exp.Expr) -> bool:
             return True
         node = node.parent
     return False
+
+
+def _groups(select: exp.Select) -> bool:
+    """Whether a SELECT returns a row per group of the rows it reads, not a row per row read.
+
+    It does with GROUP BY, DISTINCT or HAVING (which without GROUP BY makes all the rows one
+    group), or with an aggregate that is not the function a window computes: in
+    `sum(count(*)) OVER ()`, `count(*)` groups the rows and `sum` is computed over the groups. An
+    aggregate inside a PIVOT belongs to the PIVOT's source, not to the SELECT.
+    """
+    if any(select.args.get(arg) for arg in ("group", "distinct", "having")):
+        return True
+    return any(
+        not _windowed(aggregate) and not _in_pivot(aggregate)
+        for aggregate in find_all_in_scope(select, exp.AggFunc)
+    )
+
+
+def _windowed(aggregate: exp.Expr) -> bool:
+    """Whether an aggregate is the function a window computes, through FILTER and the like."""
+    node = aggregate
+    while isinstance(node.parent, _AGGREGATE_WRAPPERS) and node.arg_key == "this":
+        node = node.parent
+        if isinstance(node, exp.Window):
+            return True
+    return False
+
+
+def _pivoted(source: exp.Expr) -> bool:
+    """Whether a source has a PIVOT, which returns a row per group; an UNPIVOT does not count."""
+    return any(not pivot.args.get("unpivot") for pivot in source.args.get("pivots") or [])
+
+
+def _source(scope: Scope, node: exp.Expr) -> exp.Table | Scope | None:
+    """The source a FROM or join target of a scope's SELECT reads.
+
+    sqlglot gives a CTE read with a PIVOT or UNPIVOT as a table of the CTE's name, so such a table
+    is looked up among the CTEs.
+    """
+    source = scope.sources.get(node.alias_or_name)
+    if isinstance(source, exp.Table) and node.args.get("pivots"):
+        return scope.cte_sources.get(source.name, source)
+    return source
+
+
+def _row_branches(scope: Scope) -> list[Scope]:
+    """The branches whose rows a set operation returns: EXCEPT returns its first branch's rows,
+    and the second only removes some of them."""
+    branches = scope.set_operation_scopes
+    return branches[:1] if isinstance(scope.expression, exp.Except) else branches
 
 
 def _in_pivot(node: exp.Expr) -> bool:

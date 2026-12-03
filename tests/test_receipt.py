@@ -1,4 +1,6 @@
 import json
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -7,6 +9,7 @@ from answer_lineage.calls import check_statement
 from answer_lineage.ledger import load_ledger, load_schema
 from answer_lineage.receipt import (
     NOT_RUN,
+    REPEATED_ROWS,
     UNTRUSTED_CLOSE,
     UNTRUSTED_OPEN,
     Backing,
@@ -68,6 +71,12 @@ def test_a_code_value_exists_only_as_written_and_its_meaning_is_not_on_record(
     assert coded.unbacked == unbacked
 
 
+def test_a_number_compared_with_a_coded_column_is_no_code_value_on_record():
+    coded = receipt("SELECT count(*) AS n FROM mdrfoi WHERE EVENT_LOCATION = 0")
+    exists = entry(coded, "code exists")
+    assert (exists.backing, exists.missing) == ((), ("mdrfoi.EVENT_LOCATION = 0",))
+
+
 def test_a_date_call_shows_the_format_of_its_column():
     date = entry(
         receipt("SELECT count(*) AS n FROM mdrfoi WHERE substr(DATE_RECEIVED, 7, 4) = '2026'"),
@@ -110,6 +119,31 @@ def test_a_join_without_a_coverage_row_shows_its_column_rows_and_is_not_backed()
 
 
 @pytest.mark.parametrize(
+    ("sql", "column"),
+    [
+        (
+            "SELECT count(*) AS n FROM foitext a JOIN foitext b "
+            "ON a.MDR_REPORT_KEY = b.MDR_REPORT_KEY",
+            "foitext.MDR_REPORT_KEY",
+        ),
+        (
+            "SELECT count(*) AS n FROM mdrfoi a JOIN mdrfoi b ON a.EVENT_TYPE = b.EVENT_TYPE",
+            "mdrfoi.EVENT_TYPE",
+        ),
+        (
+            "SELECT count(*) AS n FROM mdrfoi m "
+            "JOIN (VALUES ('D'), ('IN')) AS v(code) ON m.EVENT_TYPE = v.code",
+            "mdrfoi.EVENT_TYPE",
+        ),
+    ],
+)
+def test_a_join_on_one_source_column_is_backed_by_its_row(sql: str, column: str):
+    join = entry(receipt(sql), "join")
+    assert join.backed
+    assert join.backing == (row(column),)
+
+
+@pytest.mark.parametrize(
     ("sql", "rows"),
     [
         (
@@ -126,7 +160,30 @@ def test_a_join_without_a_coverage_row_shows_its_column_rows_and_is_not_backed()
 def test_counting_is_backed_by_the_key_rows_of_the_table_it_counts(sql: str, rows: list[str]):
     counting = entry(receipt(sql), "counting")
     assert counting.backed
+    assert counting.fanned_out is False
     assert subjects(counting) == rows
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT count(*) AS n FROM mdrfoi "
+        "LATERAL VIEW explode(split(MANUFACTURER_NAME, ' ')) t AS w",
+        "SELECT count(*) AS n FROM mdrfoi "
+        "LATERAL VIEW OUTER explode(split(MANUFACTURER_NAME, ' ')) t AS w",
+        "SELECT count(*) AS n FROM mdrfoi "
+        "LATERAL VIEW posexplode(split(MANUFACTURER_NAME, ' ')) t AS i, w",
+        "SELECT count(*) AS n FROM mdrfoi m "
+        "JOIN (VALUES ('D'), ('IN')) AS v(code) ON m.EVENT_TYPE = v.code",
+    ],
+)
+def test_a_count_of_rows_that_repeat_says_so_and_is_not_backed(sql: str):
+    counted = receipt(sql)
+    counting = entry(counted, "counting")
+    assert counting.fanned_out
+    assert not counting.backed
+    assert counting.missing == (REPEATED_ROWS,)
+    assert f"    {REPEATED_ROWS}: nothing on record\n" in render_text(counted)
 
 
 def test_counting_shows_whether_a_report_key_repeats():
@@ -145,6 +202,44 @@ def test_counting_shows_whether_a_report_key_repeats():
         (
             "SELECT * FROM (SELECT EVENT_TYPE, count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE) "
             "WHERE n > 10",
+            False,
+        ),
+        (
+            "SELECT EVENT_TYPE, rank() OVER (ORDER BY count(*) DESC) AS r FROM mdrfoi "
+            "GROUP BY EVENT_TYPE",
+            False,
+        ),
+        ("SELECT sum(count(*)) OVER () AS total FROM mdrfoi", False),
+        ("SELECT 1 AS one FROM mdrfoi HAVING count(*) > 5", False),
+        ("SELECT EVENT_TYPE FROM mdrfoi GROUP BY EVENT_TYPE", False),
+        ("SELECT DISTINCT EVENT_TYPE FROM mdrfoi", False),
+        (
+            "SELECT * FROM (SELECT EVENT_TYPE, ADVERSE_EVENT_FLAG FROM mdrfoi) "
+            "PIVOT (count(*) FOR ADVERSE_EVENT_FLAG IN ('Y', 'N'))",
+            False,
+        ),
+        ("SELECT explode(collect_set(EVENT_TYPE)) AS e FROM mdrfoi", True),
+        (
+            "WITH Counts AS (SELECT EVENT_TYPE, count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE) "
+            "SELECT * FROM counts",
+            False,
+        ),
+        (
+            "SELECT a.EVENT_TYPE, a.n, b.m "
+            "FROM (SELECT EVENT_TYPE, count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE) a "
+            "JOIN (SELECT EVENT_TYPE, max(DATE_RECEIVED) AS m FROM mdrfoi GROUP BY EVENT_TYPE) b "
+            "ON a.EVENT_TYPE = b.EVENT_TYPE",
+            False,
+        ),
+        (
+            "SELECT g.n, m.MDR_REPORT_KEY "
+            "FROM (SELECT EVENT_TYPE, count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE) g "
+            "JOIN mdrfoi m ON g.EVENT_TYPE = m.EVENT_TYPE",
+            True,
+        ),
+        (
+            "SELECT EVENT_TYPE, count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE "
+            "EXCEPT ALL SELECT EVENT_TYPE, 1 AS n FROM mdrfoi",
             False,
         ),
     ],
@@ -178,6 +273,12 @@ def test_the_envelope_holds_every_row_and_a_value_cannot_close_it():
     assert (lines[0], lines[-1]) == (UNTRUSTED_OPEN, UNTRUSTED_CLOSE)
     assert [json.loads(line) for line in lines[1:-1]] == rows
     assert UNTRUSTED_CLOSE not in "\n".join(lines[1:-1])
+
+
+def test_the_envelope_writes_dates_and_decimals_as_text():
+    rows = [{"d": date(2020, 1, 2), "t": datetime(2020, 1, 2, 12, 30), "x": Decimal("1.50")}]
+    lines = envelope(rows).splitlines()
+    assert json.loads(lines[1]) == {"d": "2020-01-02", "t": "2020-01-02T12:30:00", "x": "1.50"}
 
 
 def test_the_command_prints_a_receipt(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
