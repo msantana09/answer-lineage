@@ -534,16 +534,20 @@ class Gate:
     def _what_if(
         self, tree: exp.Query, date_swap: DateSwap, swaps: Sequence[tuple[str, str]]
     ) -> WhatIf:
-        """Write, check and run a what-if; a refusal or failure is returned, not raised."""
+        """Write, check and run a what-if; a refusal or failure, writing it included, is returned,
+        not raised."""
         names = dict.fromkeys([column for column, _ in swaps] + [other for _, other in swaps])
         columns = tuple(DateColumn(column=name, format=self._date_format(name)) for name in names)
-        sql = what_if_sql(tree, self.schema, date_swap, swaps)
         written = {
             "calls": tuple(call.sql for call in date_swap.calls),
             "swapped_in": "every use" if date_swap.reads is None else "the calls",
             "columns": columns,
-            "sql": sql,
+            "sql": "",
         }
+        try:
+            written["sql"] = sql = what_if_sql(tree, self.schema, date_swap, swaps)
+        except Exception as error:
+            return WhatIf(**written, status="failed", result=_error(error), row_count=None)
         try:
             checked = check_statement(sql, self.schema)
         except Refused as refused:
