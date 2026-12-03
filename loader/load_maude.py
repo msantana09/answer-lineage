@@ -501,14 +501,18 @@ for table in TO_RUN:
     profiled = time.monotonic()
     stats, marks = measured["stats"], measured["marks"]
     crlf_records = counts["crlf"] - (0 if fixed_header else 1)
-    report(f"  rows {rows:,} vs file lines minus header {expected_rows:,} "
-           f"(difference {rows - expected_rows:+,}); vs CRLF-ended lines minus header "
-           f"{crlf_records:,} (difference {rows - crlf_records:+,})")
+    report(
+        f"  rows {rows:,} vs file lines minus header {expected_rows:,} "
+        f"(difference {rows - expected_rows:+,}); vs CRLF-ended lines minus header "
+        f"{crlf_records:,} (difference {rows - crlf_records:+,})"
+    )
     chars = sum(s["chars"] or 0 for s in stats.values())
     # Bare LF and CR bytes sit inside values, so length() already counts them.
     rebuilt = chars + (len(columns) - 1) * rows + 2 * counts["crlf"] + header_bytes
-    report(f"  bytes rebuilt from the table {rebuilt:,} vs file {counts['bytes']:,} "
-           f"(difference {counts['bytes'] - rebuilt:+,})")
+    report(
+        f"  bytes rebuilt from the table {rebuilt:,} vs file {counts['bytes']:,} "
+        f"(difference {counts['bytes'] - rebuilt:+,})"
+    )
     for c, s in stats.items():
         if "distinct" in s:
             report(
@@ -543,8 +547,10 @@ for table in TO_RUN:
                 f"  year-shaped values without a date mark {c}: "
                 f"{s[year_parses] / s['non_null']:.4%} of non-NULL"
             )
-    stages = "" if PROFILE_ONLY else (
-        f"extract {extracted - started:.0f}s, load {loaded - extracted:.0f}s, "
+    stages = (
+        ""
+        if PROFILE_ONLY
+        else (f"extract {extracted - started:.0f}s, load {loaded - extracted:.0f}s, ")
     )
     report(f"  timings: {stages}profile {profiled - loaded:.0f}s; ledger rows {len(ledger)}")
     save_section(table, section_start)
@@ -599,8 +605,10 @@ for child in DATA_TABLES:
 tables = {t: json.loads((PARTS / f"{t}.columns.json").read_text()) for t in DATA_TABLES}
 held_back = {t: json.loads((PARTS / f"{t}.columns.json").read_text()) for t in DICTIONARIES}
 (OUT / "maude.json").write_text(
-    json.dumps({"catalog": CATALOG, "schema": SCHEMA, "tables": tables, "held_back": held_back},
-               indent=2) + "\n"
+    json.dumps(
+        {"catalog": CATALOG, "schema": SCHEMA, "tables": tables, "held_back": held_back}, indent=2
+    )
+    + "\n"
 )
 with (OUT / "ledger.jsonl").open("w") as f:
     for t in DATA_TABLES:
