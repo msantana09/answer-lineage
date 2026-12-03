@@ -47,15 +47,25 @@ fi
 
 ANSWER_LINEAGE_RUN_ID="ask-$(date -u +%Y%m%dT%H%M%SZ)"
 export ANSWER_LINEAGE_RUN_ID
-# Above the gate's 300-second warehouse timeout for a query plus its date what-if query.
+# The gate gives each warehouse statement 300 seconds and, after the query, runs one what-if
+# statement for each group of date calls it can swap. This covers the query and one what-if; a
+# query with two or more such groups can run past it.
 export MCP_TOOL_TIMEOUT=660000
 
 events=$(mktemp)
 trap 'rm -f "$events"' EXIT
 
+status=0
 claude -p "$1" --tools "" --strict-mcp-config --mcp-config "$root/gate.json" \
   --allowedTools mcp__gate__lookup,mcp__gate__run_query --no-chrome --setting-sources "" \
-  --output-format stream-json --verbose >"$events"
+  --output-format stream-json --verbose >"$events" || status=$?
+
+# A failed run's stream can end mid-event, so it is printed as written, not parsed.
+if ((status != 0)); then
+  echo "ask.sh: claude exited $status; its stream-json events follow" >&2
+  cat "$events" >&2
+  exit "$status"
+fi
 
 # The final result text, then the text of the last run_query tool result: the answer and its
 # receipt. A tool result's content is a string or a list of content blocks.
