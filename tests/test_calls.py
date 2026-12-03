@@ -62,11 +62,15 @@ def date(sql: str, *columns: str) -> Call:
     return Call("date", columns, sql)
 
 
-def counting(sql: str, *columns: str, fanned_out: bool) -> Call:
-    return Call("counting", columns, sql, fanned_out=fanned_out)
+def counting(sql: str, *columns: str, fanned_out: bool, tables: tuple[str, ...]) -> Call:
+    return Call("counting", columns, sql, fanned_out=fanned_out, tables=tables)
 
 
-COUNT_ROWS = counting("COUNT(*)", fanned_out=False)
+def count_rows(*tables: str, fanned_out: bool) -> Call:
+    return counting("COUNT(*)", fanned_out=fanned_out, tables=tables)
+
+
+COUNT_ROWS = count_rows("mdrfoi", fanned_out=False)
 REPORT_KEY_JOIN = join(
     "mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY",
     "device.MDR_REPORT_KEY",
@@ -82,7 +86,7 @@ SAME_DAY_REPORTS = [
         "mdrfoi.MDR_REPORT_KEY",
     ),
     date("a.DATE_RECEIVED = b.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED"),
-    counting("COUNT(*)", fanned_out=True),
+    count_rows("mdrfoi", fanned_out=True),
 ]
 
 ALLOWED = [
@@ -165,15 +169,15 @@ ALLOWED = [
                 "foidevproblem.DEVICE_PROBLEM_CODE = '2993'", "foidevproblem.DEVICE_PROBLEM_CODE"
             ),
             filter_(
-                "device.MDR_REPORT_KEY IN (SELECT foidevproblem.MDR_REPORT_KEY AS mdr_report_key "
-                "FROM main.maude.foidevproblem AS foidevproblem "
+                "device.MDR_REPORT_KEY IN (SELECT foidevproblem.MDR_REPORT_KEY "
+                "FROM foidevproblem "
                 "WHERE foidevproblem.DEVICE_PROBLEM_CODE = '2993')",
                 "device.MDR_REPORT_KEY",
                 "foidevproblem.DEVICE_PROBLEM_CODE",
                 "foidevproblem.MDR_REPORT_KEY",
             ),
             code("foidevproblem.DEVICE_PROBLEM_CODE", "2993"),
-            COUNT_ROWS,
+            count_rows("device", fanned_out=False),
         ],
         [],
         id="subqueries",
@@ -200,7 +204,7 @@ ALLOWED = [
         [
             filter_("foitext.TEXT_TYPE_CODE = 'D'", "foitext.TEXT_TYPE_CODE"),
             code("foitext.TEXT_TYPE_CODE", "D"),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("foitext", fanned_out=True),
         ],
         [],
         id="LATERAL VIEW explode",
@@ -213,7 +217,7 @@ ALLOWED = [
                 "SIZE(FILTER(SPLIT(LOWER(foitext.FOI_TEXT), ' '), w -> w = 'fire')) > 0",
                 "foitext.FOI_TEXT",
             ),
-            COUNT_ROWS,
+            count_rows("foitext", fanned_out=False),
         ],
         [],
         id="lambda in filter()",
@@ -283,7 +287,7 @@ ALLOWED = [
             filter_("mdrfoi.EVENT_TYPE = 'D'", "mdrfoi.EVENT_TYPE"),
             code("mdrfoi.EVENT_TYPE", "D"),
             REPORT_KEY_JOIN,
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="COUNT(*) fanned out by a join",
@@ -294,7 +298,10 @@ ALLOWED = [
         [
             REPORT_KEY_JOIN,
             counting(
-                "COUNT(DISTINCT mdrfoi.MDR_REPORT_KEY)", "mdrfoi.MDR_REPORT_KEY", fanned_out=True
+                "COUNT(DISTINCT mdrfoi.MDR_REPORT_KEY)",
+                "mdrfoi.MDR_REPORT_KEY",
+                fanned_out=True,
+                tables=("device", "mdrfoi"),
             ),
         ],
         [],
@@ -310,7 +317,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 join_type="left",
             ),
-            COUNT_ROWS,
+            count_rows("device", "mdrfoi", fanned_out=False),
         ],
         [],
         id="join on a unique key",
@@ -321,7 +328,7 @@ ALLOWED = [
         [
             filter_("device.BRAND_NAME = 'X'", "device.BRAND_NAME"),
             REPORT_KEY_JOIN,
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="comma join with a WHERE equality",
@@ -329,7 +336,7 @@ ALLOWED = [
     pytest.param(
         "SELECT count(*) AS reports FROM mdrfoi AS m "
         "JOIN device AS d ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY WHERE MDR_REPORT_KEY = '1'",
-        [REPORT_KEY_JOIN, counting("COUNT(*)", fanned_out=True)],
+        [REPORT_KEY_JOIN, count_rows("device", "mdrfoi", fanned_out=True)],
         ["mdr_report_key = '1'"],
         id="ambiguous column",
     ),
@@ -343,7 +350,7 @@ ALLOWED = [
                 "device.MDR_REPORT_KEY",
                 "patient.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", "patient", fanned_out=True),
         ],
         [],
         id="comma joins chained",
@@ -359,7 +366,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 "patient.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", "patient", fanned_out=True),
         ],
         [],
         id="comma joins to a table written last",
@@ -373,7 +380,7 @@ ALLOWED = [
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="inner join keyed in WHERE",
@@ -392,7 +399,7 @@ ALLOWED = [
                 "mdrfoi.EVENT_TYPE",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="OR in ON with a key in WHERE",
@@ -404,13 +411,15 @@ ALLOWED = [
         [
             join(
                 "mdrfoi.MDR_REPORT_KEY = d.MDR_REPORT_KEY AND d.BRAND_NAME = "
-                "(SELECT MAX(device.BRAND_NAME) AS _col_0 FROM main.maude.device AS device)",
+                "(SELECT MAX(device.BRAND_NAME) FROM device)",
                 "device.BRAND_NAME",
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("MAX(device.BRAND_NAME)", "device.BRAND_NAME", fanned_out=False),
-            counting("COUNT(*)", fanned_out=True),
+            counting(
+                "MAX(device.BRAND_NAME)", "device.BRAND_NAME", fanned_out=False, tables=("device",)
+            ),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="subquery in ON",
@@ -426,7 +435,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 "patient.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", "patient", fanned_out=True),
         ],
         [],
         id="USING joins chained",
@@ -434,7 +443,7 @@ ALLOWED = [
     pytest.param(
         "SELECT count(*) AS devices FROM (mdrfoi, device) "
         "WHERE mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY",
-        [REPORT_KEY_JOIN, counting("COUNT(*)", fanned_out=True)],
+        [REPORT_KEY_JOIN, count_rows("device", "mdrfoi", fanned_out=True)],
         [],
         id="comma join in parentheses",
     ),
@@ -445,7 +454,7 @@ ALLOWED = [
         [
             filter_("device.BRAND_NAME <> 'X'", "device.BRAND_NAME"),
             REPORT_KEY_JOIN,
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="long AND chain",
@@ -478,6 +487,7 @@ ALLOWED = [
                 "COUNT(*) FILTER(WHERE mdrfoi.EVENT_TYPE = 'D')",
                 "mdrfoi.EVENT_TYPE",
                 fanned_out=False,
+                tables=("mdrfoi",),
             ),
             COUNT_ROWS,
         ],
@@ -492,6 +502,7 @@ ALLOWED = [
                 "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY patient.PATIENT_SEQUENCE_NUMBER)",
                 "patient.PATIENT_SEQUENCE_NUMBER",
                 fanned_out=False,
+                tables=("patient",),
             )
         ],
         [],
@@ -499,7 +510,14 @@ ALLOWED = [
     ),
     pytest.param(
         "SELECT first(EVENT_TYPE) IGNORE NULLS AS first_type FROM mdrfoi",
-        [counting("FIRST(mdrfoi.EVENT_TYPE) IGNORE NULLS", "mdrfoi.EVENT_TYPE", fanned_out=False)],
+        [
+            counting(
+                "FIRST(mdrfoi.EVENT_TYPE) IGNORE NULLS",
+                "mdrfoi.EVENT_TYPE",
+                fanned_out=False,
+                tables=("mdrfoi",),
+            )
+        ],
         [],
         id="IGNORE NULLS",
     ),
@@ -519,6 +537,7 @@ ALLOWED = [
                 "COUNT(*) OVER (PARTITION BY device.MDR_REPORT_KEY)",
                 "device.MDR_REPORT_KEY",
                 fanned_out=False,
+                tables=("device",),
             )
         ],
         [],
@@ -535,7 +554,7 @@ ALLOWED = [
                 "patient.MDR_REPORT_KEY",
                 "patient.PATIENT_SEQUENCE_NUMBER",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("patient", fanned_out=True),
         ],
         [],
         id="self-join",
@@ -567,7 +586,7 @@ ALLOWED = [
             ),
             filter_("device.BRAND_NAME = 'X'", "device.BRAND_NAME"),
             filter_(
-                "EXISTS(SELECT 1 AS `1` FROM main.maude.device AS d "
+                "EXISTS(SELECT 1 FROM device AS d "
                 "WHERE d.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY AND d.BRAND_NAME = 'X')",
                 "device.BRAND_NAME",
                 "device.MDR_REPORT_KEY",
@@ -586,12 +605,12 @@ ALLOWED = [
             filter_("d2.MDR_REPORT_KEY = d.MDR_REPORT_KEY", "device.MDR_REPORT_KEY"),
             filter_("d2.BRAND_NAME <> d.BRAND_NAME", "device.BRAND_NAME"),
             filter_(
-                "EXISTS(SELECT 1 AS `1` FROM main.maude.device AS d2 "
+                "EXISTS(SELECT 1 FROM device AS d2 "
                 "WHERE d2.MDR_REPORT_KEY = d.MDR_REPORT_KEY AND d2.BRAND_NAME <> d.BRAND_NAME)",
                 "device.BRAND_NAME",
                 "device.MDR_REPORT_KEY",
             ),
-            COUNT_ROWS,
+            count_rows("device", fanned_out=False),
         ],
         [],
         id="correlated EXISTS over the same table",
@@ -608,13 +627,12 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
             ),
             filter_(
-                "EXISTS(SELECT 1 AS `1` FROM deaths AS d "
-                "WHERE d.MDR_REPORT_KEY = device.MDR_REPORT_KEY)",
+                "EXISTS(SELECT 1 FROM deaths AS d WHERE d.MDR_REPORT_KEY = device.MDR_REPORT_KEY)",
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
             code("mdrfoi.EVENT_TYPE", "D"),
-            COUNT_ROWS,
+            count_rows("device", fanned_out=False),
         ],
         [],
         id="EXISTS over a CTE",
@@ -663,7 +681,12 @@ ALLOWED = [
         [
             filter_("t.dated > 10", "mdrfoi.DATE_RECEIVED"),
             date("COUNT(mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED"),
-            counting("COUNT(mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED", fanned_out=False),
+            counting(
+                "COUNT(mdrfoi.DATE_RECEIVED)",
+                "mdrfoi.DATE_RECEIVED",
+                fanned_out=False,
+                tables=("mdrfoi",),
+            ),
         ],
         [],
         id="a count of dates compared outside its CTE",
@@ -712,6 +735,7 @@ ALLOWED = [
                 "LAST(mdrfoi.REPORT_SOURCE_CODE) RESPECT NULLS",
                 "mdrfoi.REPORT_SOURCE_CODE",
                 fanned_out=False,
+                tables=("mdrfoi",),
             ),
             COUNT_ROWS,
         ],
@@ -740,7 +764,7 @@ ALLOWED = [
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            COUNT_ROWS,
+            count_rows("device", "mdrfoi", fanned_out=False),
         ],
         [],
         id="join key that is an expression",
@@ -754,7 +778,7 @@ ALLOWED = [
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="join key compared as a number",
@@ -768,7 +792,7 @@ ALLOWED = [
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="join key compared with <=>",
@@ -783,7 +807,7 @@ ALLOWED = [
                 "mdrfoi.EVENT_TYPE",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="join key that is a COALESCE over one source",
@@ -798,7 +822,7 @@ ALLOWED = [
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", fanned_out=True),
         ],
         [],
         id="join to a subquery grouped by GROUPING SETS",
@@ -848,15 +872,14 @@ ALLOWED = [
         [
             filter_("device.BRAND_NAME = 'X'", "device.BRAND_NAME"),
             filter_(
-                "mdrfoi.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY AS mdr_report_key "
-                "FROM main.maude.device AS device WHERE device.BRAND_NAME = 'X')",
+                "mdrfoi.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY "
+                "FROM device WHERE device.BRAND_NAME = 'X')",
                 "device.BRAND_NAME",
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
             filter_(
-                "mdrfoi.MDR_REPORT_KEY <> ALL (SELECT patient.MDR_REPORT_KEY AS mdr_report_key "
-                "FROM main.maude.patient AS patient)",
+                "mdrfoi.MDR_REPORT_KEY <> ALL (SELECT patient.MDR_REPORT_KEY FROM patient)",
                 "mdrfoi.MDR_REPORT_KEY",
                 "patient.MDR_REPORT_KEY",
             ),
@@ -870,8 +893,7 @@ ALLOWED = [
         "WHERE MDR_REPORT_KEY = SOME (SELECT MDR_REPORT_KEY FROM device)",
         [
             filter_(
-                "mdrfoi.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY AS mdr_report_key "
-                "FROM main.maude.device AS device)",
+                "mdrfoi.MDR_REPORT_KEY = ANY (SELECT device.MDR_REPORT_KEY FROM device)",
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.MDR_REPORT_KEY",
             ),
@@ -904,8 +926,8 @@ ALLOWED = [
         [
             filter_(
                 "(mdrfoi.MDR_REPORT_KEY, mdrfoi.EVENT_TYPE) IN "
-                "(SELECT device.MDR_REPORT_KEY AS mdr_report_key, "
-                "device.BRAND_NAME AS brand_name FROM main.maude.device AS device)",
+                "(SELECT device.MDR_REPORT_KEY, "
+                "device.BRAND_NAME FROM device)",
                 "device.BRAND_NAME",
                 "device.MDR_REPORT_KEY",
                 "mdrfoi.EVENT_TYPE",
@@ -929,7 +951,7 @@ ALLOWED = [
     pytest.param(
         "SELECT count(*) AS devices FROM mdrfoi PIVOT (count(*) FOR EVENT_TYPE IN ('D', 'IN')) "
         "AS p JOIN device d ON p.MDR_REPORT_KEY = d.MDR_REPORT_KEY",
-        [counting("COUNT(*)", fanned_out=True)],
+        [count_rows("device", fanned_out=True)],
         [
             "PIVOT(COUNT(*) FOR EVENT_TYPE IN ('D', 'IN'))",
             "p.mdr_report_key = device.MDR_REPORT_KEY",
@@ -940,7 +962,7 @@ ALLOWED = [
         "SELECT count(*) AS dates FROM "
         "(SELECT MDR_REPORT_KEY, DATE_RECEIVED, DATE_OF_EVENT FROM mdrfoi) "
         "UNPIVOT (d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))",
-        [counting("COUNT(*)", fanned_out=True)],
+        [count_rows(fanned_out=True)],
         ["UNPIVOT(d FOR which IN (DATE_RECEIVED, DATE_OF_EVENT))"],
         id="UNPIVOT",
     ),
@@ -975,14 +997,14 @@ ALLOWED = [
     ),
     pytest.param(
         "SELECT count(*) AS rows FROM mdrfoi LATERAL VIEW explode(array('a', 'b')) t AS v",
-        [counting("COUNT(*)", fanned_out=True)],
+        [count_rows("mdrfoi", fanned_out=True)],
         [],
         id="LATERAL VIEW of a constant",
     ),
     pytest.param(
         "SELECT count(*) AS n FROM "
         "(SELECT explode(array(MDR_REPORT_KEY, EVENT_TYPE)) AS v FROM mdrfoi) AS t",
-        [counting("COUNT(*)", fanned_out=True)],
+        [count_rows("mdrfoi", fanned_out=True)],
         [],
         id="explode in the select list of a subquery",
     ),
@@ -992,7 +1014,7 @@ ALLOWED = [
         "ON m.EVENT_TYPE = t.code GROUP BY t.label",
         [
             join("mdrfoi.EVENT_TYPE = t.code", "mdrfoi.EVENT_TYPE"),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("mdrfoi", fanned_out=True),
         ],
         [],
         id="join to VALUES",
@@ -1046,7 +1068,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 "patient.MDR_REPORT_KEY",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", "patient", fanned_out=True),
         ],
         [],
         id="comma join to a join in parentheses",
@@ -1067,7 +1089,8 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 "patient.MDR_REPORT_KEY",
             ),
-            COUNT_ROWS,
+            count_rows("patient", fanned_out=False),
+            count_rows("device", "mdrfoi", fanned_out=False),
         ],
         [],
         id="USING join to a source unique on the key",
@@ -1082,7 +1105,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 join_type="right",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="RIGHT JOIN keeping the rows that repeat",
@@ -1097,7 +1120,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 join_type="right",
             ),
-            COUNT_ROWS,
+            count_rows("device", "mdrfoi", fanned_out=False),
         ],
         [],
         id="RIGHT JOIN to a source unique on the key",
@@ -1112,7 +1135,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 join_type="full",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="FULL JOIN with the repeating side first",
@@ -1127,7 +1150,7 @@ ALLOWED = [
                 "mdrfoi.MDR_REPORT_KEY",
                 join_type="full",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("device", "mdrfoi", fanned_out=True),
         ],
         [],
         id="FULL JOIN with the repeating side second",
@@ -1138,9 +1161,17 @@ ALLOWED = [
             date("COUNT(DISTINCT mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED"),
             date("MAX(mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED"),
             counting(
-                "COUNT(DISTINCT mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED", fanned_out=False
+                "COUNT(DISTINCT mdrfoi.DATE_RECEIVED)",
+                "mdrfoi.DATE_RECEIVED",
+                fanned_out=False,
+                tables=("mdrfoi",),
             ),
-            counting("MAX(mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED", fanned_out=False),
+            counting(
+                "MAX(mdrfoi.DATE_RECEIVED)",
+                "mdrfoi.DATE_RECEIVED",
+                fanned_out=False,
+                tables=("mdrfoi",),
+            ),
         ],
         [],
         id="COUNT(DISTINCT) of a date",
@@ -1215,7 +1246,7 @@ ALLOWED = [
                 "mdrfoi.DATE_OF_EVENT",
                 "mdrfoi.DATE_RECEIVED",
             ),
-            counting("COUNT(*)", fanned_out=True),
+            count_rows("mdrfoi", fanned_out=True),
         ],
         [],
         id="posexplode position of dates",
@@ -1232,6 +1263,106 @@ ALLOWED = [
         ],
         [],
         id="label chosen by a date comparison",
+    ),
+    pytest.param(
+        "SELECT y, count(*) AS n FROM (SELECT substr(DATE_RECEIVED, 7, 4) AS y FROM mdrfoi) "
+        "WHERE y <> '2025' GROUP BY y",
+        [
+            filter_("y <> '2025'", "mdrfoi.DATE_RECEIVED"),
+            date("SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)", "mdrfoi.DATE_RECEIVED"),
+            date("y <> '2025'", "mdrfoi.DATE_RECEIVED"),
+            date("y", "mdrfoi.DATE_RECEIVED"),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a subquery without a name",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM mdrfoi "
+        "WHERE MDR_REPORT_KEY IN (SELECT * FROM (SELECT max(MDR_REPORT_KEY) FROM device))",
+        [
+            filter_(
+                "mdrfoi.MDR_REPORT_KEY IN (SELECT * FROM (SELECT MAX(device.MDR_REPORT_KEY) "
+                "FROM device))",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting(
+                "MAX(device.MDR_REPORT_KEY)",
+                "device.MDR_REPORT_KEY",
+                fanned_out=False,
+                tables=("device",),
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a star over an unnamed expression",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM mdrfoi m WHERE EXISTS (SELECT d.MDR_REPORT_KEY, count(*) "
+        "FROM device d WHERE d.MDR_REPORT_KEY = m.MDR_REPORT_KEY GROUP BY 1 ORDER BY 2 DESC)",
+        [
+            filter_(
+                "device.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            filter_(
+                "EXISTS(SELECT d.MDR_REPORT_KEY, COUNT(*) FROM device AS d "
+                "WHERE d.MDR_REPORT_KEY = mdrfoi.MDR_REPORT_KEY "
+                "GROUP BY d.MDR_REPORT_KEY ORDER BY 2 DESC)",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            count_rows("device", fanned_out=False),
+            COUNT_ROWS,
+        ],
+        [],
+        id="ORDER BY the position of an unnamed output in a subquery",
+    ),
+    pytest.param(
+        "WITH device AS (SELECT * FROM device WHERE BRAND_NAME = 'X') SELECT count(*) AS n "
+        "FROM device WHERE MDR_REPORT_KEY IN (SELECT MDR_REPORT_KEY FROM main.maude.device)",
+        [
+            filter_("device.BRAND_NAME = 'X'", "device.BRAND_NAME"),
+            filter_(
+                "device.MDR_REPORT_KEY IN (SELECT device.MDR_REPORT_KEY FROM main.maude.device)",
+                "device.MDR_REPORT_KEY",
+            ),
+            count_rows("device", fanned_out=False),
+        ],
+        [],
+        id="a table named like a CTE keeps its schema",
+    ),
+    pytest.param(
+        "SELECT count(*) AS n FROM mdrfoi WHERE MDR_REPORT_KEY IN "
+        "(SELECT k FROM (SELECT max(MDR_REPORT_KEY) FROM device) AS t(k))",
+        [
+            filter_(
+                "mdrfoi.MDR_REPORT_KEY IN "
+                "(SELECT t.k FROM (SELECT MAX(device.MDR_REPORT_KEY) FROM device) AS t(k))",
+                "device.MDR_REPORT_KEY",
+                "mdrfoi.MDR_REPORT_KEY",
+            ),
+            counting(
+                "MAX(device.MDR_REPORT_KEY)",
+                "device.MDR_REPORT_KEY",
+                fanned_out=False,
+                tables=("device",),
+            ),
+            COUNT_ROWS,
+        ],
+        [],
+        id="a subquery that names its columns",
+    ),
+    pytest.param(
+        "SELECT max(n) AS m FROM (SELECT count(*) AS n FROM foitext) AS t",
+        [
+            count_rows("foitext", fanned_out=False),
+            counting("MAX(t.n)", fanned_out=False, tables=()),
+        ],
+        [],
+        id="an aggregate over an aggregate without GROUP BY",
     ),
 ]
 

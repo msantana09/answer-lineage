@@ -36,7 +36,9 @@ Phase 1 is under construction. What exists today is the statement check, the ful
 it hands the warehouse, and call extraction (filters, code meanings, joins, date handling and
 counting, each traced to its source columns). The MAUDE loader, a Databricks notebook, loads the
 current-year files as published and writes the table list the check allows and the measured
-profile of every column, the ledger's first entries. The gate and receipts come next.
+profile of every column, the ledger's first entries. Receipts are built from those: each call with
+the ledger rows that back it, or nothing on record, printed offline by
+`python -m answer_lineage.receipt <file.sql>`. The gate comes next.
 
 ## Layout
 

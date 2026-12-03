@@ -68,7 +68,8 @@ class Call:
     source column passed through unchanged written as `table.COLUMN`, except where the query's
     own qualifier is needed to read it: a self-join's two sides, or a subquery's own sources.
     Such a column keeps the name the query reads it by when a CTE or subquery renamed it. The
-    other fields belong to one kind each.
+    aliases and names that qualification made up are left out, so the fragment reads as written.
+    The other fields belong to one kind each.
     """
 
     kind: CallKind
@@ -84,6 +85,14 @@ class Call:
     A join repeats the rows of a side it keeps unless the other side is unique on the join key:
     an inner or LEFT join keeps the sources written before it, a RIGHT join the source it joins,
     a FULL join both.
+    """
+    tables: tuple[str, ...] = ()
+    """For counting: the served tables whose rows the aggregate reads, sorted.
+
+    They are followed into each CTE, subquery and set operation branch that returns the rows it
+    reads, and not into one that groups or removes duplicates (GROUP BY, an aggregate outside a
+    window, DISTINCT, UNION), whose rows are no longer a table's own. The target of a SEMI or ANTI
+    join only filters rows.
     """
 
 
@@ -343,6 +352,19 @@ _ALLOWED_ANONYMOUS_FUNCTIONS = frozenset({"btrim", "make_date"})
 
 # The `meta` key that marks a join written with USING or NATURAL, before qualify rewrites it.
 _WRITTEN_WITH_USING = "written_with_using"
+
+# The `meta` key that holds the name an output alias was written with, before qualify adds aliases
+# of its own and renames some; an alias without it is one qualify made.
+_WRITTEN_NAME = "written_name"
+
+# The `meta` key that holds a source's alias as written, its column list included, before qualify
+# names unnamed sources and moves a column list onto the outputs it names; an alias without it is
+# one qualify made.
+_WRITTEN_TABLE_ALIAS = "written_table_alias"
+
+# The `meta` key that holds the select list a SELECT was written with, when it holds a star that
+# qualify expands into the names it gives the source's columns.
+_WRITTEN_SELECTS = "written_selects"
 
 # The functions a join key can be written under: each maps the column's distinct values to
 # values that are still mostly distinct, so an equality between two of them still pairs rows by
@@ -869,12 +891,20 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
     USING or NATURAL join as ON; such a join is marked in its `meta` first, so the join check
     can still tell how it was written. `= SOME (SELECT ...)` parses its query bare, which renders
     as `ANY(SELECT ...)` and parses back inside a subquery; it is put in that subquery first, so
-    a fragment renders the same from the executed SQL.
+    a fragment renders the same from the executed SQL. Aliases and starred select lists are
+    marked with what was written, so a fragment can be rendered without the names qualify makes.
     """
     qualified = tree.copy()
     for join in qualified.find_all(exp.Join):
         if join.args.get("using") or join.text("method").upper() == "NATURAL":
             join.meta[_WRITTEN_WITH_USING] = True
+    for alias in qualified.find_all(exp.Alias):
+        alias.meta[_WRITTEN_NAME] = alias.alias
+    for table_alias in qualified.find_all(exp.TableAlias):
+        table_alias.meta[_WRITTEN_TABLE_ALIAS] = table_alias.copy()
+    for select in qualified.find_all(exp.Select):
+        if any(projection.is_star for projection in select.expressions):
+            select.meta[_WRITTEN_SELECTS] = [projection.copy() for projection in select.expressions]
     for any_ in qualified.find_all(exp.Any):
         if isinstance(any_.this, exp.Select | exp.SetOperation):
             any_.set("this", exp.Subquery(this=any_.this))
@@ -963,6 +993,14 @@ class _Extractor:
             for scope in scopes
             for column in find_all_in_scope(scope.expression, exp.Column)
         }
+        root = scopes[-1].expression
+        # The names the query itself gives its sources; any other qualifier is one qualify made.
+        self.written_names = {table.name.lower() for table in root.find_all(exp.Table)} | {
+            alias.meta[_WRITTEN_TABLE_ALIAS].name.lower()
+            for alias in root.find_all(exp.TableAlias)
+            if _WRITTEN_TABLE_ALIAS in alias.meta
+        }
+        self.cte_names = {cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)}
         self.origins: dict[int, _Origin | None] = {}
         self.calls: dict[CallKind, list[Call]] = {kind: [] for kind in get_args(CallKind)}
         self.not_extracted: list[str] = []
@@ -1061,6 +1099,7 @@ class _Extractor:
         if not aggregates:
             return
         fanned_out = self._input_fans_out(scope)
+        tables = tuple(sorted(self._counted_tables(scope)))
         for aggregate in aggregates:
             # The call is the aggregate with the clauses around it: FILTER, OVER and the like.
             fragment: exp.Expr = aggregate
@@ -1073,7 +1112,10 @@ class _Extractor:
                 self._unattributed(fragment)
             else:
                 sql = self._render(fragment)
-                self._add(Call("counting", self._sorted(origin), sql, fanned_out=fanned_out))
+                call = Call(
+                    "counting", self._sorted(origin), sql, fanned_out=fanned_out, tables=tables
+                )
+                self._add(call)
 
     def _dates(self, scope: Scope) -> None:
         for column in find_all_in_scope(scope.expression, exp.Column):
@@ -1111,7 +1153,42 @@ class _Extractor:
         for clause in find_all_in_scope(scope.expression, exp.Pivot, exp.TableSample):
             self._unattributed(clause)
 
-    # Fan-out: whether the rows an aggregate reads can repeat
+    # Fan-out: whether the rows an aggregate reads can repeat, and whose rows they are
+
+    def _counted_tables(self, scope: Scope) -> set[str]:
+        """The served tables whose rows a scope reads (see `Call.tables`)."""
+        expression = scope.expression
+        if isinstance(expression, exp.SetOperation):
+            branches = scope.set_operation_scopes
+            return set().union(*(self._passed_tables(branch) for branch in branches))
+        if not isinstance(expression, exp.Select):
+            return set()
+        filtering = {
+            id(join.this)
+            for join in find_all_in_scope(expression, exp.Join)
+            if join.is_semi_or_anti_join
+        }
+        tables: set[str] = set()
+        for node in _sources(expression):
+            source = scope.sources.get(_source_name(node))
+            if isinstance(source, exp.Table) and id(node) not in filtering:
+                name = self.schema.table_name(source.name)
+                if name is not None:
+                    tables.add(name)
+            elif isinstance(source, Scope) and id(node) not in filtering:
+                tables |= self._passed_tables(source)
+        return tables
+
+    def _passed_tables(self, scope: Scope) -> set[str]:
+        """The served tables whose rows a CTE, subquery or branch returns as it read them."""
+        expression = scope.expression
+        if expression.args.get("group") or expression.args.get("distinct"):
+            return set()
+        # An aggregate outside a window returns a row per group, as GROUP BY does.
+        for aggregate in find_all_in_scope(expression, exp.AggFunc):
+            if not isinstance(aggregate.find_ancestor(exp.Window, exp.Select), exp.Window):
+                return set()
+        return self._counted_tables(scope)
 
     def _input_fans_out(self, scope: Scope) -> bool:
         """Whether the rows a scope reads can repeat through its joins, laterals or sources."""
@@ -1315,39 +1392,71 @@ class _Extractor:
         table through more than one qualifier (a self-join), so that the rendered SQL still
         reads as one query. It is then written with the schema's spelling of the column name,
         unless a CTE or subquery renamed the column: the qualifier reads it by the new name.
+
+        The names qualify made are left out, so the fragment reads as the query wrote it: the
+        aliases qualify gives tables, unnamed subqueries, VALUES and outputs, the qualifiers that
+        name them, and the catalog and schema of a served table, kept only where a CTE has the
+        table's name. An alias qualify renamed gets its written name back, a select list written
+        with a star is written so again, and an ORDER BY that named an unnamed output by its
+        position does so again.
         """
         rendered = fragment.copy()
-        pairs = [
-            (original, copied)
-            for original, copied in zip(fragment.walk(), rendered.walk(), strict=True)
-            if isinstance(original, exp.Column)
+        pairs = list(zip(fragment.walk(), rendered.walk(), strict=True))
+        columns = [
+            (original, copied) for original, copied in pairs if isinstance(original, exp.Column)
         ]
         sources: dict[int, tuple[str, str]] = {}
         qualifiers: dict[str, set[str]] = {}
-        for original, _ in pairs:
+        for original, _ in columns:
             origin = self._origin(original)
             source = None if origin is None else origin.column
             if source is not None:
                 table, name = source.split(".")
                 sources[id(original)] = (table, name)
                 qualifiers.setdefault(table, set()).add(original.table)
-        for original, copied in pairs:
-            if id(original) not in sources:
+        for original, copied in columns:
+            if id(original) in sources:
+                table, name = sources[id(original)]
+                if len(qualifiers[table]) > 1 or self._bound_inside(original, fragment):
+                    table = original.table
+                    if name.lower() != original.name.lower():
+                        name = original.name
+                replacement = exp.column(name, self._written_qualifier(table))
+            elif (position := _output_position(original)) is not None:
+                replacement = exp.Literal.number(position)
+            elif original.table and self._written_qualifier(original.table) is None:
+                replacement = exp.column(original.name)
+            else:
                 continue
-            table, name = sources[id(original)]
-            if len(qualifiers[table]) > 1 or self._bound_inside(original, fragment):
-                table = original.table
-                if name.lower() != original.name.lower():
-                    name = original.name
-            replacement = exp.column(name, table)
             if copied is rendered:
                 rendered = replacement
             else:
                 copied.replace(replacement)
+        for original, copied in pairs:
+            written = original.meta.get(_WRITTEN_NAME)
+            if isinstance(original, exp.Alias) and written is None:
+                copied.replace(copied.this)
+            elif isinstance(original, exp.Alias) and written != copied.alias:
+                copied.set("alias", exp.to_identifier(written))
+            elif isinstance(original, exp.TableAlias):
+                written_alias = original.meta.get(_WRITTEN_TABLE_ALIAS)
+                copied.replace(None if written_alias is None else written_alias.copy())
+            elif isinstance(copied, exp.Table) and copied.name.lower() not in self.cte_names:
+                copied.set("catalog", None)
+                copied.set("db", None)
+        # Last, as it replaces whole select lists the passes above walk into.
+        for original, copied in pairs:
+            written_selects = original.meta.get(_WRITTEN_SELECTS)
+            if written_selects is not None:
+                copied.set("expressions", [projection.copy() for projection in written_selects])
         if isinstance(rendered, exp.Pivot):
             # A PIVOT's name names the source it makes, not the clause.
             rendered.set("alias", None)
         return rendered.sql(dialect=DIALECT, comments=False)
+
+    def _written_qualifier(self, name: str) -> str | None:
+        """A column qualifier as rendered: None when qualify made the name it qualifies by."""
+        return name if name.lower() in self.written_names else None
 
     def _bound_inside(self, column: exp.Column, fragment: exp.Expr) -> bool:
         """Whether the source a column's qualifier names is declared inside the fragment."""
@@ -1427,6 +1536,23 @@ def _projections_at(scope: Scope, index: int) -> list[exp.Expr] | None:
         return projected
     if isinstance(expression, exp.Select) and index < len(expression.expressions):
         return [expression.expressions[index].unalias()]
+    return None
+
+
+def _output_position(column: exp.Column) -> int | None:
+    """The position of the output an ORDER BY column names, when qualify named that output.
+
+    qualify writes ORDER BY 2 as a reference to the second output's name, and names an output
+    that is an unnamed expression `_col_1`.
+    """
+    order = column.parent.parent if isinstance(column.parent, exp.Ordered) else None
+    select = order.parent if isinstance(order, exp.Order) else None
+    if column.table or not isinstance(select, exp.Select):
+        return None
+    for position, projection in enumerate(select.expressions, start=1):
+        made = isinstance(projection, exp.Alias) and _WRITTEN_NAME not in projection.meta
+        if made and projection.alias == column.name and not projection.this.output_name:
+            return position
     return None
 
 
