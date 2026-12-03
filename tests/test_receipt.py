@@ -71,6 +71,39 @@ def test_a_code_value_exists_only_as_written_and_its_meaning_is_not_on_record(
     assert coded.unbacked == unbacked
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT count_if(EVENT_TYPE = 'DEATH') AS deaths FROM mdrfoi",
+        "SELECT sum(CASE WHEN EVENT_TYPE = 'DEATH' THEN 1 ELSE 0 END) AS deaths FROM mdrfoi",
+        "SELECT CASE WHEN EVENT_TYPE = 'DEATH' THEN 'death' END AS k, count(*) AS n FROM mdrfoi "
+        "GROUP BY 1",
+        "SELECT if(EVENT_TYPE IN ('DEATH', 'IN'), 1, 0) AS serious FROM mdrfoi",
+        "SELECT count(*) AS n FROM mdrfoi m JOIN device d "
+        "ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY AND m.EVENT_TYPE = 'DEATH'",
+        "SELECT MDR_REPORT_KEY, EVENT_TYPE = 'DEATH' AS died FROM mdrfoi",
+        "SELECT t.label, count(*) AS n FROM mdrfoi m "
+        "JOIN (VALUES ('DEATH', 'death')) AS t(code, label) ON m.EVENT_TYPE = t.code "
+        "GROUP BY t.label",
+        "SELECT CASE EVENT_TYPE WHEN 'DEATH' THEN 1 END AS died FROM mdrfoi",
+        "SELECT count(*) AS n FROM mdrfoi WHERE array_contains(array('DEATH'), EVENT_TYPE)",
+        "SELECT count(*) AS n FROM mdrfoi WHERE upper(EVENT_TYPE) = 'DEATH'",
+        "SELECT count(nullif(EVENT_TYPE, 'DEATH')) AS n FROM mdrfoi",
+        "SELECT count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE = 'DEATH'",
+        "SELECT * FROM (SELECT EVENT_TYPE FROM mdrfoi) "
+        "PIVOT (count(*) FOR EVENT_TYPE IN ('DEATH'))",
+        "SELECT count(*) AS n FROM mdrfoi WHERE coalesce(EVENT_TYPE, 'none') = 'DEATH'",
+        "SELECT count(*) AS n FROM mdrfoi "
+        "WHERE EVENT_TYPE = ANY (SELECT code FROM VALUES ('DEATH') AS t(code))",
+    ],
+)
+def test_a_code_value_compared_anywhere_is_checked_against_the_ledger(sql: str):
+    assert (
+        "  code exists: 'DEATH' in mdrfoi.EVENT_TYPE\n"
+        "    mdrfoi.EVENT_TYPE = 'DEATH': nothing on record\n"
+    ) in render_text(receipt(sql))
+
+
 def test_a_number_compared_with_a_coded_column_is_no_code_value_on_record():
     coded = receipt("SELECT count(*) AS n FROM mdrfoi WHERE EVENT_LOCATION = 0")
     exists = entry(coded, "code exists")
@@ -240,6 +273,11 @@ def test_counting_shows_whether_a_report_key_repeats():
         (
             "SELECT EVENT_TYPE, count(*) AS n FROM mdrfoi GROUP BY EVENT_TYPE "
             "EXCEPT ALL SELECT EVENT_TYPE, 1 AS n FROM mdrfoi",
+            False,
+        ),
+        (
+            "SELECT EVENT_TYPE FROM mdrfoi GROUP BY EVENT_TYPE "
+            "INTERSECT ALL SELECT EVENT_TYPE FROM mdrfoi",
             False,
         ),
     ],

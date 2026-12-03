@@ -371,11 +371,36 @@ _WRITTEN_TABLE_ALIAS = "written_table_alias"
 _WRITTEN_SELECTS = "written_selects"
 _WRITTEN_PROJECTION = "written_projection"
 
-# The functions a join key can be written under: each maps the column's distinct values to
-# values that are still mostly distinct, so an equality between two of them still pairs rows by
-# key.
+# The `meta` key that holds the name a column was written with, before qualify lower-cases it; a
+# column without it is one qualify made.
+_WRITTEN_COLUMN = "written_column"
+
+# The nodes a SELECT reads rows from, and the `meta` key that holds the position of each among
+# the nodes of its kinds in the tree as parsed (in `find_all` order), so that a refusal can name
+# a source as the query wrote it.
+_SOURCE_NODES: tuple[type[exp.Expr], ...] = (exp.Table, exp.Subquery, exp.Values, exp.Lateral)
+_WRITTEN_SOURCE = "written_source"
+
+# The functions a join key, or a column compared with a code value, can be written under: each
+# maps the column's distinct values to values that are still mostly distinct, so an equality
+# between two of them still pairs rows by key, and a value compared with one is compared with
+# the column's own values.
 _KEY_FUNCTIONS: frozenset[type[exp.Expr]] = frozenset(
     {exp.Cast, exp.TryCast, exp.Trim, exp.Upper, exp.Lower}
+)
+
+# The nodes that compare an expression with a value for being equal or not (see `_compared`):
+# `=`, `<>`, `<=>`, IS DISTINCT FROM, IN and NOT IN, nullif, a CASE that compares one expression
+# WHEN by WHEN, and array_contains.
+_EQUALITIES: tuple[type[exp.Expr], ...] = (
+    exp.EQ,
+    exp.NEQ,
+    exp.NullSafeEQ,
+    exp.NullSafeNEQ,
+    exp.In,
+    exp.Nullif,
+    exp.Case,
+    exp.ArrayContains,
 )
 
 _COMPARISONS: tuple[type[exp.Expr], ...] = (
@@ -449,9 +474,10 @@ def _check_query(tree: exp.Query, sql: str, tokens: list[Token], schema: Schema)
     except OptimizeError as error:
         raise Refused(f"the query's names cannot be resolved: {error}") from error
     _check_columns(scopes, schema)
+    written = list(tree.find_all(*_SOURCE_NODES))
     for scope in scopes:
         if isinstance(scope.expression, exp.Select):
-            _check_linked(scope.expression)
+            _check_linked(scope.expression, written)
 
 
 def executed_sql(tree: exp.Query, schema: Schema) -> str:
@@ -495,13 +521,15 @@ def _aggregates(scope: Scope) -> bool:
     A SELECT's rows are when it groups the rows it reads (see `_groups`), unless its select list
     explodes them again; or, with no LATERAL VIEW, when every source it reads rows from is a
     PIVOT, or a CTE or subquery whose rows are. A set operation's rows are when it removes
-    duplicates, or when the rows of every branch it returns rows from are.
+    duplicates, or when the rows of every branch it returns rows from are; for INTERSECT ALL,
+    when the rows of any branch are, since each row it returns is a row of every branch.
     """
     expression = scope.expression
     if isinstance(expression, exp.SetOperation):
         if expression.args.get("distinct"):
             return True
-        return all(_aggregates(branch) for branch in _row_branches(scope))
+        branches = [_aggregates(branch) for branch in _row_branches(scope)]
+        return any(branches) if isinstance(expression, exp.Intersect) else all(branches)
     if not isinstance(expression, exp.Select):
         return False
     if any(projection.find(exp.Explode, exp.Posexplode) for projection in expression.expressions):
@@ -625,20 +653,22 @@ def _check_nodes(tree: exp.Query) -> None:
         name = (
             _CONSTRUCT_NAMES.get(kind) or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind.__name__).lower()
         )
-        written = node.sql(dialect=DIALECT)
-        if len(written) > 60:
-            written = written[:57] + "..."
-        raise Refused(f"{name} is not allowed in a query: {written}")
+        raise Refused(f"{name} is not allowed in a query: {_shortened(node.sql(dialect=DIALECT))}")
+
+
+def _shortened(sql: str) -> str:
+    """SQL quoted in a refusal, cut to 60 characters."""
+    return sql if len(sql) <= 60 else sql[:57] + "..."
 
 
 def _check_function(node: exp.Func) -> None:
     if type(node) is exp.Anonymous:
-        name = node.name.lower()
-        allowed = name in _ALLOWED_ANONYMOUS_FUNCTIONS
+        allowed = node.name.lower() in _ALLOWED_ANONYMOUS_FUNCTIONS
     else:
-        name = node.sql_name().lower()
         allowed = type(node) in _ALLOWED_FUNCTIONS
     if not allowed:
+        # Named as the function is written, not by its class: decode(...) parses to DecodeCase.
+        name = node.sql(dialect=DIALECT).split("(", 1)[0].lower()
         raise Refused(f"function {name} is not allowed")
 
 
@@ -650,10 +680,10 @@ def _check_cte_names(tree: exp.Query) -> None:
     """
     seen: set[str] = set()
     for cte in tree.find_all(exp.CTE):
-        name = cte.alias_or_name.lower()
-        if name in seen:
+        name = cte.alias_or_name
+        if name.lower() in seen:
             raise Refused(f"the CTE name {name} is defined twice; give each CTE its own name")
-        seen.add(name)
+        seen.add(name.lower())
 
 
 def _check_columns(scopes: list[Scope], schema: Schema) -> None:
@@ -663,15 +693,19 @@ def _check_columns(scopes: list[Scope], schema: Schema) -> None:
     leaves a bare name unqualified when two sources have it or none does. Databricks reads a
     name no source has as a function where one exists, without parentheses: `user` is the
     session user. sqlglot's scope leaves the bare names in HAVING and QUALIFY out of its
-    columns, since they can name the SELECT's outputs, so those are read here too.
+    columns, since they can name the SELECT's outputs, so those are read here too. The bare names
+    of a set operation are those of its ORDER BY, which names its outputs (qualify writes ORDER BY
+    1 as the first output's name).
     """
     types = ensure_schema(_column_types(schema), dialect=DIALECT)
     for scope in scopes:
         resolver = Resolver(scope, types)
         resolvers = [resolver, *resolver.outer_resolvers()]
         names = {name for outer in resolvers for name in outer.all_columns}
-        bare = [(column, names) for column in scope.unqualified_columns]
         select = scope.expression
+        if isinstance(select, exp.SetOperation):
+            names |= set(select.named_selects)
+        bare = [(column, names) for column in scope.unqualified_columns]
         if isinstance(select, exp.Select):
             outputs = names | set(select.named_selects)
             for clause in (select.args.get("having"), select.args.get("qualify")):
@@ -684,14 +718,17 @@ def _check_columns(scopes: list[Scope], schema: Schema) -> None:
         for column, known in bare:
             if column.name not in known:
                 raise Refused(
-                    f"{column.name} is not a column of any source the query reads; name a column "
-                    "of its tables, CTEs or subqueries, and name the columns of VALUES and "
-                    "LATERAL VIEW in their alias"
+                    f"{_written_column(column)} is not a column of any source the query reads; "
+                    "name a column of its tables, CTEs or subqueries, and name the columns of "
+                    "VALUES and LATERAL VIEW in their alias"
                 )
 
 
-def _check_linked(select: exp.Select) -> None:
+def _check_linked(select: exp.Select, written: list[exp.Expr]) -> None:
     """Refuse a SELECT of a qualified tree whose sources are not all linked to each other.
+
+    `written` are the source nodes of the tree as parsed (see `_WRITTEN_SOURCE`), by which a
+    refusal names a source as the query wrote it.
 
     The sources (tables, CTEs, subqueries, VALUES and LATERAL VIEWs) are the nodes of a graph,
     each named as the query's columns name it, and no two may share a name. Each equality
@@ -707,9 +744,10 @@ def _check_linked(select: exp.Select) -> None:
         return
     names = [_source_name(source) for source in sources]
     seen: set[str] = set()
-    for name in names:
+    for source, name in zip(sources, names, strict=True):
         # qualify does not compare a PIVOT's name with the other sources' names.
         if name.lower() in seen:
+            name = _source_name(_written_source(source, written))
             raise Refused(
                 f"two sources of one SELECT are named {name}; give each source its own name"
             )
@@ -753,21 +791,31 @@ def _check_linked(select: exp.Select) -> None:
             pending.append(name)
     for source in sources:
         if _source_name(source) not in reached:
+            unlinked = _describe_source(_written_source(source, written))
+            first = _describe_source(_written_source(sources[0], written))
             raise Refused(
-                f"{_describe_source(source)} is not linked to {_describe_source(sources[0])} "
-                "by an equality between their columns; join it on a key with "
-                "ON <column> = <column>, USING (<column>) or an equality in WHERE"
+                f"{unlinked} is not linked to {first} by an equality between their columns; "
+                "join it on a key with ON <column> = <column>, USING (<column>) or an equality "
+                "in WHERE"
             )
 
 
+def _written_source(source: exp.Expr, written: list[exp.Expr]) -> exp.Expr:
+    """The node as parsed of a source of a qualified tree (see `_WRITTEN_SOURCE`)."""
+    return written[source.meta[_WRITTEN_SOURCE]]
+
+
 def _describe_source(source: exp.Expr) -> str:
-    if isinstance(source, exp.Lateral):
-        return f"LATERAL VIEW {source.alias_or_name}"
+    """A source of a tree as parsed, in words: a table as written, with its alias; a subquery,
+    VALUES list or LATERAL VIEW by its name, or by its SQL when it has none."""
+    written = _shortened(source.sql(dialect=DIALECT))
+    if isinstance(source, exp.Table):
+        return written
     if isinstance(source, exp.Subquery):
-        return f"the subquery {source.alias_or_name}"
-    if isinstance(source, exp.Values):
-        return f"the VALUES list {source.alias_or_name}"
-    return source.sql(dialect=DIALECT)
+        return f"the subquery {source.alias or written}"
+    # The SQL of VALUES and LATERAL VIEW starts with the words that name it.
+    kind = "LATERAL VIEW" if isinstance(source, exp.Lateral) else "the VALUES list"
+    return f"{kind} {source.alias}" if source.alias else written
 
 
 def _source_name(source: exp.Expr) -> str:
@@ -830,23 +878,32 @@ def _side_source(side: exp.Expr, names: set[str]) -> str | None:
     one source and literal defaults. Any other expression can be equal on every pair of rows, as
     `left(a.k, 0)` is.
     """
-    side = side.unnest()
-    if isinstance(side, exp.Column):
-        return side.table if side.table in names else None
-    if isinstance(side, exp.Coalesce):
+    operand = _key_operand(side)
+    if isinstance(operand, exp.Column):
+        return operand.table if operand.table in names else None
+    if isinstance(operand, exp.Coalesce):
         sources = {
             _side_source(arg, names)
-            for arg in (side.this, *side.expressions)
+            for arg in (operand.this, *operand.expressions)
             if not isinstance(arg, exp.Literal | exp.Null)
         }
         return sources.pop() if len(sources) == 1 else None
-    if type(side) in _KEY_FUNCTIONS:
-        # TRIM removes the characters it is given; given a column's own value, it leaves ''.
-        characters = side.args.get("expression")
+    return None
+
+
+def _key_operand(expression: exp.Expr) -> exp.Expr | None:
+    """The expression inside the key functions (`_KEY_FUNCTIONS`) and parentheses around it.
+
+    None when a TRIM removes characters that are not written as a literal: given a column's own
+    value, it leaves ''.
+    """
+    node = expression.unnest()
+    while type(node) in _KEY_FUNCTIONS:
+        characters = node.args.get("expression")
         if characters is not None and not isinstance(characters, exp.Literal):
             return None
-        return _side_source(side.this, names)
-    return None
+        node = node.this.unnest()
+    return node
 
 
 def _where_links(select: exp.Select) -> list[_Link]:
@@ -939,10 +996,16 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
     USING or NATURAL join as ON; such a join is marked in its `meta` first, so the join check
     can still tell how it was written. `= SOME (SELECT ...)` parses its query bare, which renders
     as `ANY(SELECT ...)` and parses back inside a subquery; it is put in that subquery first, so
-    a fragment renders the same from the executed SQL. Aliases and starred select lists are
-    marked with what was written, so a fragment can be rendered without the names qualify makes.
+    a fragment renders the same from the executed SQL. Aliases, columns and starred select lists
+    are marked with what was written, so a fragment can be rendered without the names qualify
+    makes, and each source with its place in `tree`, so a refusal can name it as written.
     """
     qualified = tree.copy()
+    for index, source in enumerate(qualified.find_all(*_SOURCE_NODES)):
+        source.meta[_WRITTEN_SOURCE] = index
+    for column in qualified.find_all(exp.Column):
+        if isinstance(column.this, exp.Identifier):
+            column.meta[_WRITTEN_COLUMN] = column.name
     for join in qualified.find_all(exp.Join):
         if join.args.get("using") or join.text("method").upper() == "NATURAL":
             join.meta[_WRITTEN_WITH_USING] = True
@@ -1047,6 +1110,7 @@ class _Extractor:
             for scope in scopes
             for column in find_all_in_scope(scope.expression, exp.Column)
         }
+        self.query_scopes = {id(scope.expression): scope for scope in scopes}
         root = scopes[-1].expression
         # The names the query itself gives its sources; any other qualifier is one qualify made.
         self.written_names = {table.name.lower() for table in root.find_all(exp.Table)} | {
@@ -1070,6 +1134,7 @@ class _Extractor:
             self._unmodelled(scope)
             self._joins(scope)
             self._filters(scope)
+            self._code_meanings(scope)
             self._counting(scope)
             self._dates(scope)
         calls = [call for kind in get_args(CallKind) for call in self.calls[kind].values()]
@@ -1120,7 +1185,7 @@ class _Extractor:
                 self._predicates(node.this)
 
     def _predicates(self, condition: exp.Expr) -> None:
-        """A filter call, with its code meanings, for each predicate of a condition."""
+        """A filter call for each predicate of a condition."""
         for predicate in _conjuncts(condition):
             if id(predicate) in self.join_links:
                 continue
@@ -1129,24 +1194,129 @@ class _Extractor:
                 self._unattributed(predicate)
             elif origin.columns:
                 self._add(Call("filter", self._sorted(origin), self._render(predicate)), predicate)
-                self._code_meanings(predicate)
 
-    def _code_meanings(self, predicate: exp.Expr) -> None:
-        for comparison in find_all_in_scope(predicate, exp.EQ, exp.NEQ, exp.In):
-            if isinstance(comparison, exp.In):
-                pairs = _in_pairs(comparison)
-            else:
-                left, right = comparison.this, comparison.expression
-                pairs = [(left, right), (right, left)]
-            for column, value in pairs:
-                if not (isinstance(column, exp.Column) and isinstance(value, exp.Literal)):
+    def _code_meanings(self, scope: Scope) -> None:
+        """A code meaning for each value written in the query that a coded column is compared with.
+
+        Every comparison for being equal or not counts (see `_compared`), wherever it is: in any
+        clause, inside an aggregate, a CASE or a join condition, and the FOR of a PIVOT, which
+        compares its column with each value it lists. The column may be written under functions
+        that keep its values apart (`_coded_column`), and the value is still checked as written.
+        A value is a literal, or an expression whose values are written in the query
+        (`_written_values`).
+        """
+        for comparison in find_all_in_scope(scope.expression, *_EQUALITIES):
+            for side, other in self._compared(comparison):
+                column = self._coded_column(side)
+                if column is None:
                     continue
-                origin = self._origin(column)
-                name = None if origin is None else origin.column
-                if name is not None and name in self.profile.coded:
+                for value in self._written_values(other):
                     sql = value.sql(dialect=DIALECT)
                     written = value.name if value.is_string else None
-                    self._add(Call("code meaning", (name,), sql, value=written), comparison)
+                    self._add(Call("code meaning", (column,), sql, value=written), comparison)
+
+    def _compared(self, comparison: exp.Expr) -> list[tuple[exp.Expr, exp.Expr]]:
+        """Each pair of expressions a node of `_EQUALITIES` compares, in both orders, since either
+        can be the column: an IN pairs the expression in each place on its left with each value
+        of its list, or each output of its subquery, in that place; a CASE pairs its expression
+        with each WHEN; array_contains pairs its value with each element of an array it is
+        written with."""
+        pairs: list[tuple[exp.Expr, exp.Expr]]
+        if isinstance(comparison, exp.In):
+            query = comparison.args.get("query")
+            if query is None:
+                pairs = _in_pairs(comparison)
+            else:
+                left = comparison.this
+                targets = left.expressions if isinstance(left, exp.Tuple) else [left]
+                pairs = [
+                    (target, output)
+                    for index, target in enumerate(targets)
+                    for output in self._query_outputs(query, index)
+                ]
+        elif isinstance(comparison, exp.Case):
+            subject = comparison.this
+            whens = comparison.args["ifs"] if isinstance(subject, exp.Expr) else []
+            pairs = [(subject, when.this) for when in whens]
+        elif isinstance(comparison, exp.ArrayContains):
+            array = comparison.this
+            elements = array.expressions if isinstance(array, exp.Array) else []
+            pairs = [(comparison.expression, element) for element in elements]
+        else:
+            pairs = [(comparison.this, comparison.expression)]
+        return pairs + [(right, left) for left, right in pairs]
+
+    def _coded_column(self, expression: exp.Expr) -> str | None:
+        """The coded source column whose value an expression holds, as `table.COLUMN`.
+
+        The expression is the column, or the column under functions that keep its values apart
+        (see `_key_operand`), such as `upper(EVENT_TYPE)`, or in a COALESCE with literal defaults;
+        or a column of a CTE or subquery that selects such an expression under that name, in
+        every branch of a set operation.
+        """
+        column = _key_operand(expression)
+        if isinstance(column, exp.Coalesce):
+            arguments = (column.this, *column.expressions)
+            names = {
+                self._coded_column(argument)
+                for argument in arguments
+                if not isinstance(argument, exp.Literal | exp.Null)
+            }
+            return names.pop() if len(names) == 1 else None
+        if not isinstance(column, exp.Column):
+            return None
+        origin = self._origin(column)
+        if origin is None:
+            return None
+        if origin.column is not None:
+            return origin.column if origin.column in self.profile.coded else None
+        source = self._column_source(column)
+        projected = _projections(source, column.name) if isinstance(source, Scope) else None
+        names = {self._coded_column(output) for output in projected or []}
+        return names.pop() if len(names) == 1 else None
+
+    def _written_values(self, expression: exp.Expr) -> list[exp.Literal]:
+        """The values written in the query that an expression holds: a literal itself; for a
+        column, each value of a VALUES column it reads, or each one a CTE or subquery selects
+        under its name (in each branch of a set operation); for `= ANY (SELECT ...)` and the
+        like, each one the subquery selects."""
+        expression = expression.unnest()
+        if isinstance(expression, exp.Literal):
+            return [expression]
+        if isinstance(expression, exp.Any | exp.All):
+            outputs = self._query_outputs(expression.this, 0)
+            return [value for output in outputs for value in self._written_values(output)]
+        if not isinstance(expression, exp.Column):
+            return []
+        source = self._column_source(expression)
+        if not isinstance(source, Scope):
+            return []
+        values = source.expression
+        if isinstance(values, exp.Values):
+            names = values.alias_column_names
+            if expression.name not in names:
+                return []
+            index = names.index(expression.name)
+            rows = [
+                row.expressions if isinstance(row, exp.Tuple) else [row]
+                for row in values.expressions
+            ]
+            cells = [row[index] for row in rows if index < len(row)]
+            return [cell for cell in cells if isinstance(cell, exp.Literal)]
+        projected = _projections(source, expression.name) or []
+        return [value for output in projected for value in self._written_values(output)]
+
+    def _query_outputs(self, query: exp.Expr, index: int) -> list[exp.Expr]:
+        """The expressions a query in a condition selects at an output's position, one per
+        branch of a set operation."""
+        return _projections_at(self.query_scopes[id(query.unnest())], index) or []
+
+    def _column_source(self, column: exp.Column) -> exp.Table | Scope | None:
+        """The source a qualified column reads."""
+        scope = self.owners.get(id(column))
+        if scope is None or not column.table:
+            return None
+        return _find_source(scope, column.table)
 
     def _counting(self, scope: Scope) -> None:
         aggregates = [
@@ -1206,7 +1376,8 @@ class _Extractor:
         """Report whole, as not extracted, the clauses no kind of call describes.
 
         A PIVOT or UNPIVOT names the pivoted source's columns and its own outputs in one clause,
-        which the column resolution here does not model, so no call is read inside it. A
+        which the column resolution here does not model, so no call is read inside it but code
+        meanings (`_code_meanings`), whose columns name the pivoted source's columns. A
         TABLESAMPLE reads part of a source's rows.
         """
         for clause in find_all_in_scope(scope.expression, exp.Pivot, exp.TableSample):
@@ -1277,14 +1448,16 @@ class _Extractor:
     def _output_fans_out(self, scope: Scope) -> bool:
         """Whether the rows a scope returns can repeat what it read. Grouping restarts the count,
         as removing duplicates does, but an explode in the select list returns a row per element
-        after any grouping."""
+        after any grouping. INTERSECT ALL returns a row as often as the branch that holds it
+        least often, so its rows repeat only when every branch's do."""
         expression = scope.expression
         if isinstance(expression, exp.Lateral):
             return True
         if isinstance(expression, exp.SetOperation):
             if expression.args.get("distinct"):
                 return False
-            return any(self._output_fans_out(branch) for branch in _row_branches(scope))
+            branches = [self._output_fans_out(branch) for branch in _row_branches(scope)]
+            return all(branches) if isinstance(expression, exp.Intersect) else any(branches)
         if not isinstance(expression, exp.Select):
             return False
         if any(
@@ -1433,11 +1606,15 @@ class _Extractor:
         """The source columns of every column in a fragment, or None if one cannot be resolved.
 
         A column in the condition of a CASE WHEN or IF chooses the fragment's value without
-        reaching it, so the columns it carries are not carried by the fragment.
+        reaching it, so the columns it carries are not carried by the fragment. A column in an
+        output that a query inside the fragment selects and nothing reads is left out (see
+        `_unread_output`).
         """
         columns: set[str] = set()
         carried: set[str] = set()
         for column in fragment.find_all(exp.Column):
+            if self._unread_output(column, fragment):
+                continue
             origin = self._origin(column)
             if origin is None:
                 return None
@@ -1445,6 +1622,32 @@ class _Extractor:
             if not _in_condition(column, fragment):
                 carried |= origin.carried
         return _Origin(frozenset(columns), direct=False, carried=frozenset(carried))
+
+    def _unread_output(self, column: exp.Column, fragment: exp.Expr) -> bool:
+        """Whether a column sits in an output of a query inside `fragment` that only a column
+        naming the output reads.
+
+        The outputs of a CTE and a derived table (or a branch of one, through UNION ALL) are read
+        by name, and a column that names one rests on the output's own columns (`_origin`); the
+        outputs of the query of EXISTS are not read at all. An output still decides which rows
+        such a query returns when it explodes, or when the query removes duplicates, groups by
+        all its outputs, or is a branch of a set operation other than UNION ALL.
+        """
+        node: exp.Expr = column
+        while node is not fragment and node.parent is not None:
+            select = node.parent
+            if (
+                isinstance(select, exp.Select)
+                and select is not fragment
+                and node.arg_key == "expressions"
+                and node.find(exp.Explode, exp.Posexplode) is None
+                and not select.args.get("distinct")
+                and not (select.args.get("group") and select.args["group"].args.get("all"))
+                and _outputs_read_by_name(self.query_scopes[id(select)])
+            ):
+                return True
+            node = select
+        return False
 
     # Output
 
@@ -1455,7 +1658,8 @@ class _Extractor:
         inside the fragment (a subquery's own FROM), or when the fragment reaches the column's
         table through more than one qualifier (a self-join), so that the rendered SQL still
         reads as one query. It is then written with the schema's spelling of the column name,
-        unless a CTE or subquery renamed the column: the qualifier reads it by the new name.
+        unless a CTE or subquery renamed the column: the qualifier reads it by the new name, as
+        written. Any other column keeps the name it was written with.
 
         The names qualify made are left out, so the fragment reads as the query wrote it: the
         aliases qualify gives tables, unnamed subqueries, VALUES and outputs, the qualifiers that
@@ -1487,7 +1691,7 @@ class _Extractor:
                 if len(qualifiers[table]) > 1 or self._bound_inside(original, fragment):
                     table = original.table
                     if name.lower() != original.name.lower():
-                        name = original.name
+                        name = _written_column(original)
                 qualifier = self._written_qualifier(table)
                 made_qualifier_left_out |= qualifier is None
                 replacement = exp.column(name, qualifier)
@@ -1495,8 +1699,11 @@ class _Extractor:
                 replacement = exp.Literal.number(position)
             elif original.table and self._written_qualifier(original.table) is None:
                 made_qualifier_left_out = True
-                replacement = exp.column(original.name)
+                replacement = exp.column(_written_column(original))
             else:
+                written = original.meta.get(_WRITTEN_COLUMN)
+                if written is not None:
+                    copied.set("this", exp.to_identifier(written))
                 continue
             if copied is rendered:
                 rendered = replacement
@@ -1559,9 +1766,14 @@ class _Extractor:
 
         Two equal calls are one only when the fragments they were read from are equal as
         qualified, with the names qualify gave unnamed sources: the rendered SQL leaves those
-        names out, so the same condition on two unnamed subqueries renders alike.
+        names out, so the same condition on two unnamed subqueries renders alike. A code meaning
+        names its source column and value, so two equal ones are one wherever they were read.
         """
-        key = (call, fragment.sql(dialect=DIALECT, comments=False))
+        if call.kind == "code meaning":
+            read_from = ""
+        else:
+            read_from = fragment.sql(dialect=DIALECT, comments=False)
+        key = (call, read_from)
         self.calls[call.kind].setdefault(key, call)
 
     def _unattributed(self, fragment: exp.Expr) -> None:
@@ -1576,7 +1788,8 @@ class _Extractor:
 def _in_pairs(comparison: exp.In) -> list[tuple[exp.Expr, exp.Expr]]:
     """Each value an IN list compares with each expression on its left, position by position.
 
-    The left side is one expression or a tuple; the list is values, tuples, or one VALUES.
+    The left side is one expression or a tuple; the list is values, tuples, or one VALUES. In a
+    PIVOT's FOR, a value or tuple can have an alias, which names the output it makes.
     """
     left = comparison.this
     targets = left.expressions if isinstance(left, exp.Tuple) else [left]
@@ -1585,6 +1798,8 @@ def _in_pairs(comparison: exp.In) -> list[tuple[exp.Expr, exp.Expr]]:
         rows = rows[0].expressions
     pairs: list[tuple[exp.Expr, exp.Expr]] = []
     for row in rows:
+        if isinstance(row, exp.PivotAlias):
+            row = row.this
         values = row.expressions if isinstance(row, exp.Tuple) else [row]
         if len(values) == len(targets):
             pairs += zip(targets, values, strict=True)
@@ -1592,9 +1807,18 @@ def _in_pairs(comparison: exp.In) -> list[tuple[exp.Expr, exp.Expr]]:
 
 
 def _find_source(scope: Scope, name: str) -> exp.Table | Scope | None:
-    """The source a column's table qualifier names, looking outward from a correlated subquery."""
+    """The source a column's table qualifier names, looking outward from a correlated subquery.
+
+    As in `_source`, a table that names a CTE read with a PIVOT or UNPIVOT is looked up among the
+    CTEs: the columns of the clause name the CTE's columns.
+    """
     binding = _binding_scope(scope, name)
-    return None if binding is None else binding.sources[name]
+    if binding is None:
+        return None
+    source = binding.sources[name]
+    if isinstance(source, exp.Table) and source.args.get("pivots"):
+        return binding.cte_sources.get(source.name, source)
+    return source
 
 
 def _binding_scope(scope: Scope, name: str) -> Scope | None:
@@ -1648,6 +1872,11 @@ def _output_position(column: exp.Column) -> int | None:
         if made and projection.alias == column.name and not projection.this.output_name:
             return position
     return None
+
+
+def _written_column(column: exp.Column) -> str:
+    """A column's name as written; a column qualify made is named as qualify named it."""
+    return column.meta.get(_WRITTEN_COLUMN, column.name)
 
 
 def _written_projection(projection: exp.Expr) -> bool:
@@ -1732,6 +1961,18 @@ def _source(scope: Scope, node: exp.Expr) -> exp.Table | Scope | None:
     if isinstance(source, exp.Table) and node.args.get("pivots"):
         return scope.cte_sources.get(source.name, source)
     return source
+
+
+def _outputs_read_by_name(scope: Scope) -> bool:
+    """Whether a query's outputs are read only where a column names them, or not at all: those
+    of a CTE, a derived table and a branch of one through UNION ALL, and those of the query of
+    EXISTS (see `_Extractor._unread_output`)."""
+    while scope.is_set_operation and scope.parent is not None:
+        operation = scope.parent.expression
+        if not isinstance(operation, exp.Union) or operation.args.get("distinct"):
+            return False
+        scope = scope.parent
+    return scope.is_cte or scope.is_derived_table or isinstance(scope.expression.parent, exp.Exists)
 
 
 def _row_branches(scope: Scope) -> list[Scope]:
