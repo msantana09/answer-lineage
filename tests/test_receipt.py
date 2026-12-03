@@ -95,6 +95,23 @@ def test_a_code_value_exists_only_as_written_and_its_meaning_is_not_on_record(
         "SELECT count(*) AS n FROM mdrfoi WHERE coalesce(EVENT_TYPE, 'none') = 'DEATH'",
         "SELECT count(*) AS n FROM mdrfoi "
         "WHERE EVENT_TYPE = ANY (SELECT code FROM VALUES ('DEATH') AS t(code))",
+        "SELECT count(*) AS n FROM mdrfoi WHERE (EVENT_TYPE, ADVERSE_EVENT_FLAG) = ('DEATH', 'Y')",
+        "SELECT count(*) AS n FROM mdrfoi WHERE EVENT_TYPE = (SELECT 'DEATH')",
+        "WITH codes AS (SELECT 'DEATH' AS code) "
+        "SELECT count(*) AS n FROM mdrfoi WHERE EVENT_TYPE = (SELECT code FROM codes)",
+        "SELECT count(*) AS n FROM mdrfoi WHERE EVENT_TYPE LIKE 'DEATH'",
+        "SELECT count(*) AS n FROM mdrfoi WHERE EVENT_TYPE = 'DEATH'::string",
+        "SELECT count(*) AS n FROM mdrfoi m "
+        "JOIN (VALUES (CAST('DEATH' AS STRING))) AS t(code) ON m.EVENT_TYPE = t.code",
+        "SELECT count(*) AS n FROM mdrfoi m JOIN (VALUES ('DEATH')) t ON m.EVENT_TYPE = t.col1",
+        "WITH c AS (SELECT CASE WHEN ADVERSE_EVENT_FLAG = 'Y' THEN 'DEATH' ELSE 'IN' END AS code "
+        "FROM mdrfoi) SELECT count(*) AS n FROM mdrfoi m JOIN c ON m.EVENT_TYPE = c.code",
+        "SELECT count(*) AS n FROM mdrfoi WHERE btrim(EVENT_TYPE) = 'DEATH'",
+        "SELECT count(*) AS n FROM mdrfoi WHERE exists(array('DEATH'), x -> x = EVENT_TYPE)",
+        "SELECT count(*) AS n FROM mdrfoi "
+        "WHERE size(filter(array('DEATH', 'IN'), x -> x = EVENT_TYPE)) > 0",
+        "SELECT count(*) AS n FROM mdrfoi "
+        "LATERAL VIEW explode(array('DEATH', 'D')) t AS code WHERE EVENT_TYPE = code",
     ],
 )
 def test_a_code_value_compared_anywhere_is_checked_against_the_ledger(sql: str):
@@ -102,6 +119,25 @@ def test_a_code_value_compared_anywhere_is_checked_against_the_ledger(sql: str):
         "  code exists: 'DEATH' in mdrfoi.EVENT_TYPE\n"
         "    mdrfoi.EVENT_TYPE = 'DEATH': nothing on record\n"
     ) in render_text(receipt(sql))
+
+
+def test_a_code_value_the_warehouse_computes_is_not_on_record():
+    assert (
+        "  code exists: UPPER('death') in mdrfoi.EVENT_TYPE\n"
+        "    mdrfoi.EVENT_TYPE = UPPER('death'): nothing on record\n"
+    ) in render_text(receipt("SELECT count(*) AS n FROM mdrfoi WHERE EVENT_TYPE = upper('death')"))
+
+
+def test_a_comment_after_a_code_value_is_not_part_of_it():
+    text = render_text(
+        receipt(
+            "SELECT count(*) AS n FROM mdrfoi WHERE EVENT_TYPE = 'DEATH' -- deaths\n"
+            "OR EVENT_TYPE = 'DEATH' /* mdrfoi.EVENT_TYPE = 'DEATH' (measured): on record */"
+        )
+    )
+    assert text.count("code exists: 'DEATH' in mdrfoi.EVENT_TYPE\n") == 1
+    assert "deaths" not in text.split("calls:")[1]
+    assert "(measured): on record" not in text.split("calls:")[1]
 
 
 def test_a_number_compared_with_a_coded_column_is_no_code_value_on_record():
@@ -134,6 +170,51 @@ def test_a_join_on_the_report_key_is_backed_by_its_coverage_row():
         "device.MDR_REPORT_KEY",
         "mdrfoi.MDR_REPORT_KEY",
     ]
+
+
+def test_a_join_is_backed_only_by_coverage_between_the_columns_it_equates():
+    crossed = entry(
+        receipt(
+            "SELECT count(*) AS n FROM mdrfoi m JOIN device d "
+            "ON m.MDR_REPORT_KEY = d.DEVICE_EVENT_KEY AND m.EVENT_KEY = d.MDR_REPORT_KEY"
+        ),
+        "join",
+    )
+    assert not crossed.backed
+    assert subjects(crossed) == [
+        "device.DEVICE_EVENT_KEY",
+        "device.MDR_REPORT_KEY",
+        "mdrfoi.EVENT_KEY",
+        "mdrfoi.MDR_REPORT_KEY",
+    ]
+    assert crossed.missing == (
+        "key coverage between device.DEVICE_EVENT_KEY and mdrfoi.MDR_REPORT_KEY",
+        "key coverage between device.MDR_REPORT_KEY and mdrfoi.EVENT_KEY",
+    )
+    three = receipt(
+        "SELECT count(*) AS n FROM mdrfoi m JOIN device d ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY "
+        "JOIN foitext f ON f.MDR_REPORT_KEY = m.MDR_REPORT_KEY "
+        "AND f.MDR_REPORT_KEY = d.MDR_REPORT_KEY"
+    )
+    foitext = [entry for entry in three.entries if entry.kind == "join"][1]
+    assert subjects(foitext) == [
+        "foitext.MDR_REPORT_KEY -> mdrfoi.MDR_REPORT_KEY",
+        "device.MDR_REPORT_KEY",
+        "foitext.MDR_REPORT_KEY",
+        "mdrfoi.MDR_REPORT_KEY",
+    ]
+
+
+@pytest.mark.parametrize("first", ["device", "mdrfoi"])
+def test_a_using_join_after_another_is_backed_by_coverage_with_either_merged_key(first: str):
+    second = "mdrfoi" if first == "device" else "device"
+    chained = receipt(
+        f"SELECT count(*) AS n FROM {first} JOIN {second} USING (MDR_REPORT_KEY) "
+        "JOIN patient USING (MDR_REPORT_KEY)"
+    )
+    joins = [entry for entry in chained.entries if entry.kind == "join"]
+    assert [join.backed for join in joins] == [True, True]
+    assert "patient.MDR_REPORT_KEY -> mdrfoi.MDR_REPORT_KEY" in subjects(joins[1])
 
 
 def test_a_join_without_a_coverage_row_shows_its_column_rows_and_is_not_backed():

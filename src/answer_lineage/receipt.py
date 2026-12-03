@@ -139,7 +139,7 @@ def _entries(call: Call, schema: Schema, ledger: Ledger) -> list[Entry]:
       any kind but measured.
     - A filter or date call is backed by the column row of every source column it rests on.
     - A join is backed by each column's row and, when it joins two or more columns, by a key
-      coverage row between two of them, in either direction.
+      coverage row, in either direction, between two columns one of its equalities equates.
     - A counting call is backed by the column rows of its argument and the key column rows
       (those with a `unique` mark) of each table whose rows it counts. When the rows it counts
       can repeat, no row on record says what one of them stands for.
@@ -170,14 +170,14 @@ def _entries(call: Call, schema: Schema, ledger: Ledger) -> list[Entry]:
     if call.kind == "join":
         coverage = [
             row
-            for child in call.columns
-            for parent in call.columns
-            if child != parent
+            for one, other in call.equated
+            for child, parent in ((one, other), (other, one))
             for row in ledger.about(f"{child} -> {parent}")
         ]
         rows, missing = _column_rows(call.columns, ledger)
         if not coverage and len(call.columns) > 1:
-            missing.insert(0, f"key coverage between {' and '.join(call.columns)}")
+            pairs = call.equated or (call.columns,)
+            missing[:0] = [f"key coverage between {' and '.join(pair)}" for pair in pairs]
         return [_entry("join", call, coverage + rows, missing)]
     rows, missing = _column_rows(call.columns, ledger)
     for table in call.tables:
