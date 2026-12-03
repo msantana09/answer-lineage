@@ -38,7 +38,11 @@ counting, each traced to its source columns). The MAUDE loader, a Databricks not
 current-year files as published and writes the table list the check allows and the measured
 profile of every column, the ledger's first entries. Receipts are built from those: each call with
 the ledger rows that back it, or nothing on record, printed offline by
-`python -m answer_lineage.receipt <file.sql>`. The gate comes next.
+`python -m answer_lineage.receipt <file.sql>`. The gate, `python -m answer_lineage.gate`, serves
+`lookup` and `run_query` over MCP to agents holding its tokens: it runs each checked query on the
+warehouse, adds to the receipt what each date call's answer would be with the table's other date
+columns, and appends every receipt to a log outside the checkout. It has not yet run against a
+live warehouse.
 
 ## Layout
 

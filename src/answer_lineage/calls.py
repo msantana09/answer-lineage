@@ -488,12 +488,20 @@ def _check_query(tree: exp.Query, sql: str, tokens: list[Token], schema: Schema)
 
 def executed_sql(tree: exp.Query, schema: Schema) -> str:
     """The SQL to run for a checked tree, with every served table as catalog.schema.table."""
+    return _sql(executed_tree(tree, schema))
+
+
+def executed_tree(tree: exp.Query, schema: Schema) -> exp.Query:
+    """A copy of a checked tree with every served table as catalog.schema.table.
+
+    In it, a table reference with a schema name is a served table; one without is a CTE.
+    """
     executed = tree.copy()
     for table in _schema_table_references(executed):
         table.set("this", exp.to_identifier(_served_table(table, schema)))
         table.set("db", exp.to_identifier(schema.schema))
         table.set("catalog", exp.to_identifier(schema.catalog))
-    return _sql(executed)
+    return executed
 
 
 def extract_calls(tree: exp.Query, schema: Schema, profile: Profile) -> Extraction:

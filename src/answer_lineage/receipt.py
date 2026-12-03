@@ -1,9 +1,9 @@
 """The receipt: every judgment call a query makes, and the ledger rows that back each one.
 
 A receipt is built from the agent's SQL, its checked tree, the served schema and the ledger, with
-no warehouse and no network. Its parts are pydantic models, so the gate can serialize a receipt
-with the answer it returns. `render_text` writes one for a terminal, and `envelope` wraps a
-result set as untrusted data.
+no warehouse and no network; the gate adds the what-if queries it ran for the date calls. Its
+parts are pydantic models, so the gate can serialize a receipt with the answer it returns.
+`render_text` writes one for a terminal, and `envelope` wraps a result set as untrusted data.
 
 Run as `python -m answer_lineage.receipt <file.sql> [--question "<text>"]` from the repo root, it
 checks the query in the file against the MAUDE schema and ledger and prints its receipt, without
@@ -84,6 +84,40 @@ class Entry(BaseModel):
         return bool(self.backing) and not self.missing
 
 
+class DateColumn(BaseModel):
+    """A date column a what-if reads, with the format its values are written in."""
+
+    model_config = ConfigDict(frozen=True)
+
+    column: str
+    format: str | None
+    """The format the ledger records for the column; None when it records none."""
+
+
+class WhatIf(BaseModel):
+    """A query the gate wrote for date calls: what the answer would be with each other date
+    column of a table in place of the one the calls use.
+
+    Its rows carry the branch they come from in `what_if_date_column`: `as written` for the
+    agent's query, and `<other> in place of <column>` for each swap.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    written_by: Literal["the gate"] = "the gate"
+    calls: tuple[str, ...]
+    """The date calls it answers, as on their entries."""
+    columns: tuple[DateColumn, ...]
+    """Every date column a branch reads: the calls' own, then the others."""
+    sql: str
+    status: Literal["answered", "refused", "failed"]
+    result: str
+    """The rows inside the untrusted-data envelope when answered; the statement check's reason
+    when refused; the warehouse's error inside the envelope when failed."""
+    row_count: int | None
+    """The number of rows when answered; None otherwise."""
+
+
 class Receipt(BaseModel):
     """What a query's answer rests on."""
 
@@ -99,6 +133,8 @@ class Receipt(BaseModel):
     """Fragments no call could be read from."""
     raw_rows: bool
     """Whether the answer's rows are not each an aggregate over a group."""
+    what_ifs: tuple[WhatIf, ...] = ()
+    """The what-if queries the gate ran for the date calls; none until the query runs."""
 
     @computed_field
     @property
@@ -238,6 +274,21 @@ def render_text(receipt: Receipt) -> str:
     unbacked = receipt.unbacked
     counts = ", ".join(f"{kind} {count}" for kind, count in unbacked.items())
     lines += ["", f"not backed: {sum(unbacked.values())}" + (f" ({counts})" if counts else "")]
+    for what_if in receipt.what_ifs:
+        formats = ", ".join(
+            f"{date.column} ({date.format or 'format not on record'})" for date in what_if.columns
+        )
+        status = what_if.status
+        if what_if.row_count is not None:
+            status += f", {what_if.row_count} rows"
+        lines += [
+            "",
+            f"what-if for {' and '.join(what_if.calls)}, written by {what_if.written_by}: {status}",
+            f"  columns: {formats}",
+            "  sql:",
+            _indent(_indent(what_if.sql)),
+            what_if.result,
+        ]
     return "\n".join(lines) + "\n"
 
 
