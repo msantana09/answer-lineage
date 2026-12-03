@@ -7,8 +7,8 @@ agent; every answered query appends its receipt to the receipt log.
 
 Run as `python -m answer_lineage.gate` with `src` on the import path. It reads its settings from
 the environment (`.env.template` lists them), loads the MAUDE schema and ledger from the repo, and
-serves on 0.0.0.0 at the configured port inside its container, which publishes the port on
-127.0.0.1 only.
+serves on 0.0.0.0 at the configured port inside its container; a relay in front of the container
+publishes the port on 127.0.0.1 only.
 """
 
 import hmac

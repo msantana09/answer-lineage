@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "gate": {
+      "type": "http",
+      "url": "http://${ANSWER_LINEAGE_GATE_HOST}:${ANSWER_LINEAGE_GATE_PORT}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ANSWER_LINEAGE_CLAUDE_TOKEN}",
+        "x-answer-lineage-run": "${ANSWER_LINEAGE_RUN_ID}"
+      }
+    }
+  }
+}
