@@ -9,7 +9,7 @@ tree only, and `returns_aggregates` whether the rows it returns are aggregates o
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Literal, get_args
 
@@ -103,11 +103,47 @@ class Call:
 
 
 @dataclass(frozen=True)
+class ColumnRead:
+    """A column reference in a checked tree that reads a served table's column as stored."""
+
+    position: int
+    """The reference's place among the tree's columns in `find_all(exp.Column)` order, which
+    `executed_tree` keeps."""
+    column: str
+    """The column it reads, as `table.COLUMN`."""
+    qualifier: str
+    """The name the query reads the table by there."""
+
+
+@dataclass(frozen=True)
+class DateSwap:
+    """Date calls whose date columns can be swapped for others together, and where.
+
+    `reads` are the references to swap: those in the calls' fragments, and, in a SELECT that
+    groups or removes duplicates, every reference to the same column of the same source outside
+    an aggregate and outside WHERE and the joins, since SQL requires the select list, GROUP BY,
+    HAVING, QUALIFY and ORDER BY to agree on it there. Calls tied that way are swapped together.
+    `reads` is None when one of those references is not
+    written in the query (a star or a USING join stands for it) or reads the column through a
+    CTE, subquery or LATERAL VIEW; the column is then swapped in every use, and the calls that
+    swap the same columns that way share one `DateSwap`.
+    """
+
+    calls: tuple[Call, ...]
+    columns: tuple[str, ...]
+    """The date columns the calls rest on, sorted."""
+    reads: tuple[ColumnRead, ...] | None
+
+
+@dataclass(frozen=True)
 class Extraction:
     """The calls a query makes, and the fragments no call could be attributed to."""
 
     calls: tuple[Call, ...]
     not_extracted: tuple[str, ...]
+    date_swaps: tuple[DateSwap, ...] = field(default=(), compare=False)
+    """The date calls grouped by what swapping their columns must change together. Derived from
+    the calls and the tree, so not compared."""
 
 
 class Refused(Exception):
@@ -378,6 +414,13 @@ _WRITTEN_PROJECTION = "written_projection"
 # The `meta` key that holds the name a column was written with, before qualify lower-cases it; a
 # column without it is one qualify made.
 _WRITTEN_COLUMN = "written_column"
+
+# The `meta` key that holds a column's place among the columns of the tree as parsed (in
+# `find_all` order); a copy qualify makes of a projection, for GROUP BY 1, keeps the projection's.
+# An ORDER BY term holds the places of its columns, as qualify can put an output's name in its
+# place (see `_Extractor._ordered_reads`).
+_WRITTEN_AT = "written_at"
+_WRITTEN_ORDER_AT = "written_order_at"
 
 # The nodes a SELECT reads rows from, and the `meta` key that holds the position of each among
 # the nodes of its kinds in the tree as parsed (in `find_all` order), so that a refusal can name
@@ -1064,14 +1107,21 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
     as `ANY(SELECT ...)` and parses back inside a subquery; it is put in that subquery first, so
     a fragment renders the same from the executed SQL. Aliases, columns and starred select lists
     are marked with what was written, so a fragment can be rendered without the names qualify
-    makes, and each source with its place in `tree`, so a refusal can name it as written.
+    makes, and each source with its place in `tree`, so a refusal can name it as written. Each
+    column, and each ORDER BY term's columns, are marked with their places in `tree`, so a
+    what-if can swap a column where the query wrote it (see `DateSwap`).
     """
     qualified = tree.copy()
     for index, source in enumerate(qualified.find_all(*_SOURCE_NODES)):
         source.meta[_WRITTEN_SOURCE] = index
-    for column in qualified.find_all(exp.Column):
+    for position, column in enumerate(qualified.find_all(exp.Column)):
+        column.meta[_WRITTEN_AT] = position
         if isinstance(column.this, exp.Identifier):
             column.meta[_WRITTEN_COLUMN] = column.name
+    for ordered in qualified.find_all(exp.Ordered):
+        ordered.meta[_WRITTEN_ORDER_AT] = [
+            column.meta[_WRITTEN_AT] for column in ordered.find_all(exp.Column)
+        ]
     for join in qualified.find_all(exp.Join):
         if join.args.get("using") or join.text("method").upper() == "NATURAL":
             join.meta[_WRITTEN_WITH_USING] = True
@@ -1214,6 +1264,12 @@ class _Extractor:
         self.not_extracted: list[str] = []
         self.unattributed: set[int] = set()
         self.join_links: set[int] = set()
+        # Each date call's references to its date columns that can be swapped where they stand,
+        # under its key in `calls`, and whether that is all of them (see `DateSwap`).
+        self.date_reads: dict[tuple[Call, tuple[_Read, ...]], tuple[list[ColumnRead], bool]] = {}
+        # For each SELECT that groups, and each column of a source it reads outside an aggregate
+        # there, those references that can be swapped where they stand, and whether that is all.
+        self.tied_reads: list[tuple[list[ColumnRead], bool]] = []
 
     def run(self) -> Extraction:
         for scope in self.scopes:
@@ -1224,8 +1280,11 @@ class _Extractor:
             self._code_meanings(scope)
             self._counting(scope)
             self._dates(scope)
+            self._tied_dates(scope)
         calls = [call for kind in get_args(CallKind) for call in self.calls[kind].values()]
-        return Extraction(tuple(calls), tuple(dict.fromkeys(self.not_extracted)))
+        return Extraction(
+            tuple(calls), tuple(dict.fromkeys(self.not_extracted)), self._date_swaps()
+        )
 
     # The five kinds of call
 
@@ -1583,7 +1642,162 @@ class _Extractor:
                     self._unattributed(fragment)
                 else:
                     call = Call("date", self._sorted(fragment_origin), self._render(fragment))
-                    self._add(call, fragment)
+                    key = self._add(call, fragment)
+                    known, known_complete = self.date_reads.get(key, ([], True))
+                    reads, complete = self._date_reads(fragment)
+                    self.date_reads[key] = ([*known, *reads], known_complete and complete)
+
+    def _date_reads(self, fragment: exp.Expr) -> tuple[list[ColumnRead], bool]:
+        """The references in a date call's fragment to the date columns it rests on, and whether
+        each of them reads a served table's column where it stands, as written."""
+        reads: list[ColumnRead] = []
+        complete = True
+        for column in fragment.find_all(exp.Column):
+            if self._unread_output(column, fragment):
+                continue
+            origin = self._origin(column)
+            if origin is None or not origin.columns & self.profile.dates:
+                continue
+            read = self._column_read(column, origin)
+            if read is None:
+                complete = False
+            else:
+                reads.append(read)
+        return reads, complete
+
+    def _column_read(self, column: exp.Column, origin: _Origin) -> ColumnRead | None:
+        """The reference as a `ColumnRead`, if it reads a served table's column as written."""
+        source = self._column_source(column)
+        if not isinstance(source, exp.Table) or origin.column is None:
+            return None
+        position = column.meta.get(_WRITTEN_AT)
+        return None if position is None else ColumnRead(position, origin.column, column.table)
+
+    def _tied_dates(self, scope: Scope) -> None:
+        """Record, in a SELECT that groups, the references to each date column of each source
+        outside an aggregate and outside WHERE and the joins: the select list, GROUP BY, HAVING,
+        QUALIFY and ORDER BY must agree on them. A subquery there that refers to the SELECT's
+        sources is held to the same rule, wherever the reference sits inside it."""
+        select = scope.expression
+        if not isinstance(select, exp.Select) or not _groups(select):
+            return
+        tied: dict[tuple[str, str], tuple[list[ColumnRead], bool]] = {}
+        for column in select.find_all(exp.Column):
+            owner = self.owners.get(id(column))
+            if owner is None or _clause(column, select) in ("from", "joins", "where", "with"):
+                continue
+            if owner is not scope:
+                if not column.table or _binding_scope(owner, column.table) is not scope:
+                    continue
+            elif _in_aggregate(column, select):
+                continue
+            found = (
+                self._ordered_reads(scope, column)
+                if not column.table
+                else [(column, column.meta.get(_WRITTEN_AT))]
+            )
+            for reference, position in found:
+                origin = self._origin(reference)
+                if origin is None or origin.column not in self.profile.dates:
+                    continue
+                if not isinstance(self._column_source(reference), exp.Table):
+                    continue
+                key = (reference.table, origin.column)
+                reads, complete = tied.get(key, ([], True))
+                if position is None:
+                    tied[key] = (reads, False)
+                else:
+                    tied[key] = (
+                        [*reads, ColumnRead(position, origin.column, reference.table)],
+                        complete,
+                    )
+        self.tied_reads.extend(tied.values())
+
+    def _ordered_reads(
+        self, scope: Scope, column: exp.Column
+    ) -> list[tuple[exp.Column, int | None]]:
+        """For an ORDER BY term that names an output, each column of the output's expression with
+        the place of the column the term was written with that reads the same, if any.
+
+        In a SELECT that groups, qualify writes the output's name in place of an ORDER BY term
+        equal to an output's expression, so the term's columns are those of the expression, in
+        the same order. A term written as a column of the output's name reads that column when it
+        is a whole output. A term written as an output's own name, or as its position, reads no
+        column.
+        """
+        ordered = column.parent
+        projected = _projections(scope, column.name)
+        if not isinstance(ordered, exp.Ordered) or projected is None or len(projected) != 1:
+            return []
+        (projection,) = projected
+        columns = list(projection.find_all(exp.Column))
+        position = column.meta.get(_WRITTEN_AT)
+        if position is None:
+            places = ordered.meta.get(_WRITTEN_ORDER_AT)
+            if places == []:
+                return []
+            if places is None or len(places) != len(columns):
+                return [(inner, None) for inner in columns]
+            return list(zip(columns, places, strict=True))
+        written = column.meta.get(_WRITTEN_COLUMN, "")
+        if isinstance(projection, exp.Column) and written.lower() == projection.name.lower():
+            return [(projection, position)]
+        return []
+
+    def _date_swaps(self) -> tuple[DateSwap, ...]:
+        """The date calls grouped into `DateSwap`s, in the order of their first calls.
+
+        Calls that a grouping SELECT ties (`_tied_dates`) are one group; a call whose fragment
+        holds another's, as a comparison with a subquery does, is not tied to it. A group is
+        swapped where its references stand when every reference in it and in its ties is written
+        as a served table's column; otherwise its columns are swapped in every use, and the
+        groups that swap the same columns that way are one.
+        """
+        keys = list(self.calls["date"])
+        parents = list(range(len(keys)))
+
+        def root(index: int) -> int:
+            while parents[index] != index:
+                index = parents[index]
+            return index
+
+        owners: dict[int, list[int]] = {}
+        for index, key in enumerate(keys):
+            for read in self.date_reads[key][0]:
+                owners.setdefault(read.position, []).append(index)
+        touched_ties: list[tuple[int, list[ColumnRead], bool]] = []
+        for reads, complete in self.tied_reads:
+            touched = [index for read in reads for index in owners.get(read.position, [])]
+            for index in touched[1:]:
+                parents[root(index)] = root(touched[0])
+            if touched:
+                touched_ties.append((touched[0], reads, complete))
+        groups: dict[int, list[int]] = {}
+        for index in range(len(keys)):
+            groups.setdefault(root(index), []).append(index)
+        tied: dict[int, list[ColumnRead]] = {}
+        incomplete: set[int] = set()
+        for index, reads, complete in touched_ties:
+            tied.setdefault(root(index), []).extend(reads)
+            if not complete:
+                incomplete.add(root(index))
+        swaps: list[DateSwap] = []
+        everywhere: dict[tuple[str, ...], int] = {}
+        for group, indexes in groups.items():
+            calls = tuple(keys[index][0] for index in indexes)
+            dates = {column for call in calls for column in call.columns}
+            columns = tuple(sorted(dates & self.profile.dates))
+            if group not in incomplete and all(self.date_reads[keys[i]][1] for i in indexes):
+                found = [read for index in indexes for read in self.date_reads[keys[index]][0]]
+                unique = {read.position: read for read in [*found, *tied.get(group, [])]}
+                swaps.append(DateSwap(calls, columns, tuple(unique.values())))
+            elif columns in everywhere:
+                shared = swaps[everywhere[columns]]
+                swaps[everywhere[columns]] = DateSwap((*shared.calls, *calls), columns, None)
+            else:
+                everywhere[columns] = len(swaps)
+                swaps.append(DateSwap(calls, columns, None))
+        return tuple(swaps)
 
     def _unmodelled(self, scope: Scope) -> None:
         """Report whole, as not extracted, the clauses no kind of call describes.
@@ -1974,7 +2188,7 @@ class _Extractor:
         declared = binding.expression
         return declared is fragment or any(node is fragment for node in _ancestors(declared))
 
-    def _add(self, call: Call, fragment: exp.Expr) -> None:
+    def _add(self, call: Call, fragment: exp.Expr) -> tuple[Call, tuple[_Read, ...]]:
         """Add a call unless it was added already from a fragment whose columns read the same.
 
         The rendered SQL names a column of a CTE or subquery by its output name, and leaves out
@@ -1983,12 +2197,14 @@ class _Extractor:
         calls are one only when each column of one fragment reads what the column in its place
         in the other reads (`_reads`), however the query spells their qualifiers. A code meaning
         names its source column and value, so two equal ones are one wherever they were read.
+        Returns the call's key in `calls`.
         """
         if call.kind == "code meaning":
             reads: tuple[_Read, ...] = ()
         else:
             reads = tuple(self._reads(column) for column in fragment.find_all(exp.Column))
         self.calls[call.kind].setdefault((call, reads), call)
+        return call, reads
 
     def _reads(self, column: exp.Column) -> _Read:
         """What a column reads: the source column it passes through unchanged, by name, or else
@@ -2221,6 +2437,29 @@ def _groups(select: exp.Select) -> bool:
         not _windowed(aggregate) and not _in_pivot(aggregate)
         for aggregate in find_all_in_scope(select, exp.AggFunc)
     )
+
+
+def _clause(node: exp.Expr, select: exp.Select) -> str | None:
+    """The argument of `select` a node inside it sits in: `expressions`, `where`, `group` and
+    so on."""
+    while node.parent is not None and node.parent is not select:
+        node = node.parent
+    return node.arg_key if node.parent is select else None
+
+
+def _in_aggregate(node: exp.Expr, select: exp.Select) -> bool:
+    """Whether a node inside `select` is the argument of an aggregate that groups its rows, not
+    one a window computes, nor GROUPING, which names a grouping column."""
+    current = node.parent
+    while current is not None and current is not select:
+        if (
+            isinstance(current, exp.AggFunc)
+            and not isinstance(current, exp.Grouping | exp.GroupingId)
+            and not _windowed(current)
+        ):
+            return True
+        current = current.parent
+    return False
 
 
 def _windowed(aggregate: exp.Expr) -> bool:

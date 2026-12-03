@@ -1,6 +1,8 @@
 import json
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, TextContent
 
-from answer_lineage.calls import check_statement
+from answer_lineage.calls import check_statement, executed_sql
 from answer_lineage.gate import (
     RUN_HEADER,
     WHAT_IF_COLUMN,
@@ -137,6 +139,18 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     receipt = answer["receipt"]
     # The wire names are the contract: a renamed receipt field fails here.
     assert "executedSql" not in receipt and "whatIfs" not in receipt
+    assert set(answer) == {"answer", "row_count", "receipt", "receipt_text"}
+    assert set(receipt) == {
+        *("question", "sql", "executed_sql", "entries", "not_extracted", "raw_rows"),
+        *("what_ifs", "unbacked"),
+    }
+    assert {key for entry in receipt["entries"] for key in entry} == {
+        *("kind", "sql", "columns", "backing", "missing", "fanned_out", "backed"),
+    }
+    assert {key for what_if in receipt["what_ifs"] for key in what_if} == {
+        *("written_by", "calls", "swapped_in", "columns", "sql", "status", "result"),
+        "row_count",
+    }
     executed, what_if_sql = engine.statements
     assert executed == receipt["executed_sql"]
     assert "FROM workspace.maude.mdrfoi" in executed and executed != BY_YEAR
@@ -145,6 +159,9 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     (what_if,) = receipt["what_ifs"]
     assert what_if["written_by"] == "the gate"
     assert what_if["calls"] == ["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"]
+    assert what_if["swapped_in"] == "the calls"
+    assert "query" not in what_if
+    assert executed_sql(check_statement(what_if["sql"], SCHEMA), SCHEMA) == what_if_sql
     assert what_if["status"] == "answered" and what_if["row_count"] == 1
     columns = {date["column"]: date["format"] for date in what_if["columns"]}
     assert columns["mdrfoi.DATE_RECEIVED"] == "MM/dd/yyyy"
@@ -156,8 +173,184 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
 
     (line,) = log_lines(tmp_path)
     assert (line["agent"], line["run_id"], line["row_count"]) == ("claude", "run-7", 1)
+    assert datetime.fromisoformat(line["at"]).utcoffset() == timedelta(0)
+    assert set(line) == {"agent", "run_id", "at", "row_count", "receipt"}
+    assert set(line["receipt"]) == set(receipt)
+    assert "result" not in line["receipt"]["what_ifs"][0]
     assert line["receipt"]["question"] == "by year"
     assert DATASET_VALUE not in json.dumps(line)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("sql", "what_ifs", "written"),
+    [
+        # A filter and a grouping on one column: each is swapped alone.
+        (
+            "SELECT substr(DATE_RECEIVED, 7, 4) AS y, count(*) AS n FROM mdrfoi "
+            "WHERE DATE_RECEIVED LIKE '01/%' GROUP BY 1",
+            [
+                (["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "the calls"),
+                (["mdrfoi.DATE_RECEIVED LIKE '01/%'"], "the calls"),
+            ],
+            "SELECT SUBSTRING(DATE_RECEIVED, 7, 4) AS y, COUNT(*) AS n FROM "
+            "workspace.maude.mdrfoi WHERE mdrfoi.DATE_REPORT LIKE '01/%' GROUP BY 1",
+        ),
+        # An aggregate's argument is swapped apart from the grouping.
+        (
+            "SELECT substr(DATE_RECEIVED, 7, 4) AS y, count(DISTINCT DATE_RECEIVED) AS days "
+            "FROM mdrfoi GROUP BY 1",
+            [
+                (["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "the calls"),
+                (["COUNT(DISTINCT mdrfoi.DATE_RECEIVED)"], "the calls"),
+            ],
+            "SELECT SUBSTRING(mdrfoi.DATE_REPORT, 7, 4) AS y, "
+            "COUNT(DISTINCT DATE_RECEIVED) AS days",
+        ),
+        (
+            "SELECT count(*) AS n FROM mdrfoi "
+            "WHERE DATE_RECEIVED = (SELECT max(DATE_RECEIVED) FROM mdrfoi)",
+            [
+                (["MAX(mdrfoi.DATE_RECEIVED)"], "the calls"),
+                (
+                    ["mdrfoi.DATE_RECEIVED = (SELECT MAX(mdrfoi.DATE_RECEIVED) FROM mdrfoi)"],
+                    "the calls",
+                ),
+            ],
+            "WHERE DATE_RECEIVED = (SELECT MAX(mdrfoi.DATE_REPORT) FROM workspace.maude.mdrfoi)",
+        ),
+        # A grouped column moves with the select list that shows it, under its own name.
+        (
+            "SELECT DATE_RECEIVED, count(*) AS n FROM mdrfoi GROUP BY DATE_RECEIVED "
+            "ORDER BY DATE_RECEIVED",
+            [(["mdrfoi.DATE_RECEIVED"], "the calls")],
+            "SELECT mdrfoi.DATE_REPORT AS DATE_RECEIVED, COUNT(*) AS n FROM "
+            "workspace.maude.mdrfoi GROUP BY mdrfoi.DATE_REPORT ORDER BY mdrfoi.DATE_REPORT",
+        ),
+        (
+            "SELECT upper(DATE_RECEIVED) AS u, count(*) AS n FROM mdrfoi GROUP BY DATE_RECEIVED",
+            [(["UPPER(mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED"], "the calls")],
+            "SELECT UPPER(mdrfoi.DATE_REPORT) AS u, COUNT(*) AS n FROM workspace.maude.mdrfoi "
+            "GROUP BY mdrfoi.DATE_REPORT",
+        ),
+        # A column written with its schema keeps it: the table is not replaced.
+        (
+            "SELECT substr(maude.mdrfoi.DATE_RECEIVED, 7, 4) AS y, count(*) AS n "
+            "FROM maude.mdrfoi GROUP BY 1",
+            [(["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "the calls")],
+            "SELECT SUBSTRING(maude.mdrfoi.DATE_REPORT, 7, 4) AS y, COUNT(*) AS n FROM "
+            "workspace.maude.mdrfoi GROUP BY 1",
+        ),
+        # A subquery's reference to a grouped column moves with the grouping.
+        (
+            "SELECT m.DATE_RECEIVED, (SELECT count(*) FROM device d "
+            "WHERE d.DATE_RECEIVED = m.DATE_RECEIVED) AS c FROM mdrfoi m GROUP BY m.DATE_RECEIVED",
+            [
+                (
+                    ["device.DATE_RECEIVED = mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED"],
+                    "the calls",
+                )
+            ],
+            "SELECT m.DATE_REPORT AS DATE_RECEIVED, (SELECT COUNT(*) FROM workspace.maude.device "
+            "AS d WHERE d.DATE_RECEIVED = m.DATE_REPORT) AS c FROM workspace.maude.mdrfoi AS m "
+            "GROUP BY m.DATE_REPORT",
+        ),
+        # A CTE renamed in a branch takes a name no CTE of the query has.
+        (
+            "WITH x AS (SELECT DATE_RECEIVED AS d FROM mdrfoi), "
+            "x_what_if_1 AS (SELECT DATE_REPORT AS d FROM mdrfoi) "
+            "SELECT substr(a.d, 7, 4) AS y FROM x a JOIN x_what_if_1 b ON a.d = b.d",
+            [
+                (["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "every use"),
+                (["a.d = b.d"], "every use"),
+            ],
+            "FROM x_what_if_1_ AS a JOIN x_what_if_1_what_if_1 AS b",
+        ),
+        # Read through a CTE: every use is swapped, under the table's name alone.
+        (
+            "WITH x AS (SELECT maude.mdrfoi.DATE_RECEIVED AS d FROM maude.mdrfoi) "
+            "SELECT substr(d, 7, 4) AS y FROM x",
+            [(["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "every use")],
+            "(SELECT mdrfoi.DATE_RECEIVED AS d FROM (SELECT * EXCEPT (DATE_RECEIVED), "
+            "DATE_REPORT AS DATE_RECEIVED FROM workspace.maude.mdrfoi) AS mdrfoi)",
+        ),
+    ],
+)
+async def test_each_date_call_has_a_what_if_unless_sql_ties_calls_together(
+    tmp_path: Path, sql: str, what_ifs: list[tuple[list[str], str]], written: str
+):
+    engine = RecordingEngine()
+    async with serving(engine, tmp_path) as url, agent(url, CLAUDE) as client:
+        result = await client.call_tool("run_query", {"sql": sql, "question": "q"})
+
+    received = structured(result)["receipt"]["what_ifs"]
+    assert [what_if["calls"] for what_if in received] == [calls for calls, _ in what_ifs]
+    assert len(engine.statements) == 1 + len(received)
+    for what_if in received:
+        check_statement(what_if["sql"], SCHEMA)
+    branches = [branch for what_if in received for branch in what_if["sql"].split(" UNION ALL ")]
+    report_branches = [branch for branch in branches if "'mdrfoi.DATE_REPORT in place" in branch]
+    assert any(written in branch for branch in report_branches)
+    # A derived table has only its alias to qualify a column by.
+    if "EXCEPT" in written:
+        assert "maude.mdrfoi.DATE" not in " ".join(branches)
+    assert [what_if["swapped_in"] for what_if in received] == [swap for _, swap in what_ifs]
+
+
+@pytest.mark.anyio
+async def test_a_what_if_whose_label_column_repeats_an_output_name_is_failed(tmp_path: Path):
+    class WarehouseNames(RecordingEngine):
+        """Names a what-if's columns as the warehouse would: its label, then the query's."""
+
+        def run(self, sql: str) -> Result:
+            self.statements.append(sql)
+            if sql.startswith(f"SELECT 'as written' AS {WHAT_IF_COLUMN}"):
+                columns = (WHAT_IF_COLUMN, WHAT_IF_COLUMN, "n")
+                return Result(columns=columns, rows=(("as written", "2020", 5),))
+            return Result(columns=(WHAT_IF_COLUMN, "n"), rows=(("2020", 5),))
+
+    sql = (
+        f"SELECT substr(DATE_RECEIVED, 7, 4) AS {WHAT_IF_COLUMN}, count(*) AS n "
+        "FROM mdrfoi GROUP BY 1"
+    )
+    engine = WarehouseNames()
+    async with serving(engine, tmp_path) as url, agent(url, CLAUDE) as client:
+        result = await client.call_tool("run_query", {"sql": sql, "question": "q"})
+
+    answer = structured(result)
+    assert answer["row_count"] == 1
+    (what_if,) = answer["receipt"]["what_ifs"]
+    assert what_if["status"] == "failed" and what_if["row_count"] is None
+    assert f"more than one column named {WHAT_IF_COLUMN}" in what_if["result"]
+
+
+@pytest.mark.anyio
+async def test_a_long_query_leaves_the_gate_free_for_other_requests(tmp_path: Path):
+    dates = [
+        column for column in SCHEMA.tables["mdrfoi"] if f"mdrfoi.{column}" in LEDGER.profile().dates
+    ]
+    # Wide enough that writing and checking its what-if takes the gate a second or more.
+    keys = "".join(f"MDR_REPORT_KEY AS k{index}, " for index in range(60))
+    sql = f"SELECT {keys}coalesce({', '.join(dates)}) AS any_date FROM mdrfoi"
+    gaps: list[float] = []
+    elapsed = 0.0
+    async with serving(RecordingEngine(), tmp_path) as url, agent(url, CLAUDE) as client:
+
+        async def beat() -> None:
+            while True:
+                start = time.perf_counter()
+                await anyio.sleep(0.01)
+                gaps.append(time.perf_counter() - start)
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(beat)
+            start = time.perf_counter()
+            structured(await client.call_tool("run_query", {"sql": sql, "question": "q"}))
+            elapsed = time.perf_counter() - start
+            tasks.cancel_scope.cancel()
+
+    assert elapsed > 0.5
+    assert max(gaps) < elapsed / 4
 
 
 @pytest.mark.anyio
@@ -200,6 +393,14 @@ async def test_a_refused_statement_runs_nothing_and_a_failed_one_quotes_values_e
         ({}, 401),
         ({"Authorization": f"Bearer {'c3' * 32}"}, 401),
         ({"Authorization": f"Bearer {CLAUDE}", "Host": "gate.attacker.example"}, 421),
+        ({"Authorization": f"Bearer {CLAUDE}", "Host": "127.0.0.1:x.evil.example"}, 421),
+        ({"Authorization": f"Bearer {CLAUDE}", "Host": "127.0.0.1:"}, 421),
+        ({"Authorization": f"Bearer {CLAUDE}", "Host": "127.0.0.1:80/../x"}, 421),
+        ({"Authorization": f"Bearer {CLAUDE}", "Host": "127.0.0.1.evil"}, 421),
+        # The Host check comes before the token check.
+        ({"Host": "gate.attacker.example"}, 421),
+        ({"Authorization": f"Bearer {CLAUDE}", "Host": "127.0.0.1:8080"}, 200),
+        ({"Authorization": f"Bearer {CLAUDE}", "Host": "127.0.0.1"}, 200),
     ],
 )
 async def test_requests_without_a_token_or_from_another_host_are_turned_away(
@@ -222,15 +423,24 @@ async def test_lookup_resolves_tables_columns_and_code_values(tmp_path: Path):
         value = structured(
             await client.call_tool("lookup", {"subject": "mdrfoi.REPORT_SOURCE_CODE = 'M'"})
         )
+        hyphenated = [
+            structured(await client.call_tool("lookup", {"subject": subject}))
+            for subject in ("device.UDI-DI", "device.udi-public")
+        ]
         unknown = [
             structured(await client.call_tool("lookup", {"subject": subject}))
             for subject in (
                 "mdrfoi.NO_SUCH_COLUMN",
                 "deviceproblemcodes",
                 "mdrfoi.EVENT_TYPE = 'Z'",
+                "device.NO_SUCH_COLUMN -> mdrfoi.MDR_REPORT_KEY",
             )
         ]
+        arrow_value = structured(
+            await client.call_tool("lookup", {"subject": "mdrfoi.EVENT_TYPE = 'a->b'"})
+        )
 
+    assert set(table) == {"subject", "columns", "rows"}
     assert table["subject"] == "mdrfoi" and table["columns"] == list(SCHEMA.tables["mdrfoi"])
     assert '"subject": "mdrfoi.DATE_RECEIVED"' in table["rows"]
     assert column["subject"] == "mdrfoi.REPORT_SOURCE_CODE"
@@ -240,7 +450,34 @@ async def test_lookup_resolves_tables_columns_and_code_values(tmp_path: Path):
     assert '"source"' not in column["rows"]
     assert value["subject"] == "mdrfoi.REPORT_SOURCE_CODE = 'M'"
     assert only_enveloped(value["rows"], "is 'M' in 3,041,705")
-    assert [answer["rows"] for answer in unknown] == [NOTHING_ON_RECORD] * 3
+    # A code value may hold an arrow.
+    assert arrow_value["subject"] == "mdrfoi.EVENT_TYPE = 'a->b'"
+    assert [answer["rows"] for answer in unknown] == [NOTHING_ON_RECORD] * 4
+    # Column names with a hyphen resolve like any other.
+    assert [answer["subject"] for answer in hyphenated] == ["device.UDI-DI", "device.UDI-PUBLIC"]
+    assert '"subject": "device.UDI-DI"' in hyphenated[0]["rows"]
+    assert '"subject": "device.UDI-PUBLIC"' in hyphenated[1]["rows"]
+
+
+@pytest.mark.anyio
+async def test_lookup_serves_key_coverage_rows(tmp_path: Path):
+    subjects = (
+        "device.mdr_report_key -> MDRFOI.MDR_REPORT_KEY",
+        "device.MDR_REPORT_KEY",
+        "mdrfoi.MDR_REPORT_KEY",
+        "device",
+    )
+    async with serving(RecordingEngine(), tmp_path) as url, agent(url, CLAUDE) as client:
+        coverage, child_key, parent_key, child_table = [
+            structured(await client.call_tool("lookup", {"subject": subject}))
+            for subject in subjects
+        ]
+
+    covered = '"subject": "device.MDR_REPORT_KEY -> mdrfoi.MDR_REPORT_KEY"'
+    assert coverage["subject"] == "device.MDR_REPORT_KEY -> mdrfoi.MDR_REPORT_KEY"
+    assert covered in coverage["rows"]
+    # The row is on record for the key column on either side, and for the child table.
+    assert all(covered in answer["rows"] for answer in (child_key, parent_key, child_table))
 
 
 def test_the_warehouse_session_has_the_timeout_and_reads_results_from_the_workspace():

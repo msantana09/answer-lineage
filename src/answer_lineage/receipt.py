@@ -24,6 +24,7 @@ from sqlglot import exp
 
 from answer_lineage.calls import (
     Call,
+    Extraction,
     Refused,
     Schema,
     check_statement,
@@ -106,14 +107,20 @@ class WhatIf(BaseModel):
 
     written_by: Literal["the gate"] = "the gate"
     calls: tuple[str, ...]
-    """The date calls it answers, as on their entries."""
+    """The date calls it answers, as on their entries: one, or several that cannot be swapped
+    apart, such as a grouped column and the select list that shows it."""
+    swapped_in: Literal["the calls", "every use"]
+    """Where a branch reads the other column: `the calls`, in the calls and the places their
+    SELECT requires to agree with them; `every use`, in every use of the column in the query,
+    when a call reads it through a CTE, subquery or LATERAL VIEW, or through a star or USING."""
     columns: tuple[DateColumn, ...]
     """Every date column a branch reads: the calls' own, then the others."""
     sql: str
     status: Literal["answered", "refused", "failed"]
     result: str
     """The rows inside the untrusted-data envelope when answered; the statement check's reason
-    when refused; the warehouse's error inside the envelope when failed."""
+    when refused; when failed, the warehouse's error inside the envelope, or why the rows cannot
+    be read by column name."""
     row_count: int | None
     """The number of rows when answered; None otherwise."""
 
@@ -148,10 +155,15 @@ class Receipt(BaseModel):
 
 
 def build_receipt(
-    question: str | None, sql: str, tree: exp.Query, schema: Schema, ledger: Ledger
+    question: str | None,
+    sql: str,
+    tree: exp.Query,
+    schema: Schema,
+    ledger: Ledger,
+    extraction: Extraction,
 ) -> Receipt:
-    """The receipt for a query that passed the statement check."""
-    extraction = extract_calls(tree, schema, ledger.profile())
+    """The receipt for a query that passed the statement check, from the calls `extract_calls`
+    read from its tree with the ledger's profile."""
     executed = executed_sql(tree, schema)
     return Receipt(
         question=question,
@@ -283,7 +295,8 @@ def render_text(receipt: Receipt) -> str:
             status += f", {what_if.row_count} rows"
         lines += [
             "",
-            f"what-if for {' and '.join(what_if.calls)}, written by {what_if.written_by}: {status}",
+            f"what-if for {' and '.join(what_if.calls)}, swapped in {what_if.swapped_in}, "
+            f"written by {what_if.written_by}: {status}",
             f"  columns: {formats}",
             "  sql:",
             _indent(_indent(what_if.sql)),
@@ -337,7 +350,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"refused: {refused.reason}", file=sys.stderr)
         return 2
     ledger = load_ledger(_REPO / "ledger" / "maude.jsonl")
-    print(render_text(build_receipt(args.question, sql.strip(), tree, schema, ledger)), end="")
+    extraction = extract_calls(tree, schema, ledger.profile())
+    receipt = build_receipt(args.question, sql.strip(), tree, schema, ledger, extraction)
+    print(render_text(receipt), end="")
     print(NOT_RUN)
     return 0
 
