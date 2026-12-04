@@ -69,10 +69,14 @@ if ((status != 0)); then
   exit "$status"
 fi
 
-# The final result text, then the text of the last run_query tool result: the answer and its
-# receipt. A tool result's content is a string or a list of content blocks.
+# The final result text, then the receipt of the last run_query call: the receipt_text of its
+# answer, or the call's own text when the gate refused or failed it. A tool result's content is a
+# string or a list of content blocks.
 jq -rs '
   def text: if type == "string" then . else [.[]? | select(.type == "text") | .text] | join("\n") end;
+  def receipt: (try fromjson catch null) as $answer
+    | if ($answer | type) == "object" and ($answer.receipt_text | type) == "string"
+      then $answer.receipt_text else . end;
   [.[] | select(.type == "assistant") | .message.content[]?
     | select(.type == "tool_use" and .name == "mcp__gate__run_query") | .id] as $ids
   | ([.[] | select(.type == "result") | .result] | last) as $result
@@ -82,6 +86,6 @@ jq -rs '
       "ask.sh: no run_query result in run \($run), so no receipt; final text: \($result // "none")\n"
       | halt_error(1)
     else
-      "\($result // "")\n\n\($receipt.content | text)"
+      "\($result // "")\n\n\($receipt.content | text | receipt)"
     end
 ' --arg run "$ANSWER_LINEAGE_RUN_ID" "$events"
