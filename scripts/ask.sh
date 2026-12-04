@@ -14,6 +14,11 @@
 # aborts an HTTP tool call after 60 seconds without a first byte and after 5 minutes idle unless
 # the server's entry sets `timeout`, which raises both; gate.json sets it to Claude Code's own
 # default tool limit, about 28 hours, so neither cuts a gate call short.
+#
+# An answer also returns every row of every what-if, one run of the query per other date column.
+# Claude Code holds back an MCP tool result over MAX_MCP_OUTPUT_TOKENS (25,000 by default) and
+# this run has no tool to read it another way, so the limit is raised past any result that fits
+# the model's context: the agent reads every row, at the cost of that context.
 set -euo pipefail
 
 if [[ $# -ne 1 || -z $1 ]]; then
@@ -52,7 +57,8 @@ if [[ $code != 401 ]]; then
 fi
 
 ANSWER_LINEAGE_RUN_ID="ask-$(date -u +%Y%m%dT%H%M%SZ)"
-export ANSWER_LINEAGE_RUN_ID
+MAX_MCP_OUTPUT_TOKENS=1000000
+export ANSWER_LINEAGE_RUN_ID MAX_MCP_OUTPUT_TOKENS
 
 events=$(mktemp)
 trap 'rm -f "$events"' EXIT
@@ -69,14 +75,15 @@ if ((status != 0)); then
   exit "$status"
 fi
 
-# The final result text, then the receipt of the last run_query call: the receipt_text of its
-# answer, or the call's own text when the gate refused or failed it. A tool result's content is a
-# string or a list of content blocks.
+# The final result text, then the receipt of the last run_query call: the receipt of its answer
+# as indented JSON, since Claude Code passes the agent the structured answer, or the call's own
+# text when the gate refused or failed it. A tool result's content is a string or a list of
+# content blocks.
 jq -rs '
   def text: if type == "string" then . else [.[]? | select(.type == "text") | .text] | join("\n") end;
   def receipt: (try fromjson catch null) as $answer
-    | if ($answer | type) == "object" and ($answer.receipt_text | type) == "string"
-      then $answer.receipt_text else . end;
+    | if ($answer | type) == "object" and ($answer.receipt | type) == "object"
+      then $answer.receipt else . end;
   [.[] | select(.type == "assistant") | .message.content[]?
     | select(.type == "tool_use" and .name == "mcp__gate__run_query") | .id] as $ids
   | ([.[] | select(.type == "result") | .result] | last) as $result
@@ -86,6 +93,6 @@ jq -rs '
       "ask.sh: no run_query result in run \($run), so no receipt; final text: \($result // "none")\n"
       | halt_error(1)
     else
-      "\($result // "")\n\n\($receipt.content | text | receipt)"
+      "\($result // "")\n", ($receipt.content | text | receipt)
     end
 ' --arg run "$ANSWER_LINEAGE_RUN_ID" "$events"

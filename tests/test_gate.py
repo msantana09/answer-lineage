@@ -139,7 +139,7 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     receipt = answer["receipt"]
     # The wire names are the contract: a renamed receipt field fails here.
     assert "executedSql" not in receipt and "whatIfs" not in receipt
-    assert set(answer) == {"answer", "row_count", "receipt", "receipt_text"}
+    assert set(answer) == {"answer", "row_count", "receipt"}
     assert set(receipt) == {
         *("question", "sql", "executed_sql", "entries", "not_extracted", "raw_rows"),
         *("what_ifs", "unbacked"),
@@ -169,7 +169,7 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     assert answer["row_count"] == 1
     assert only_enveloped(answer["answer"], DATASET_VALUE)
     assert only_enveloped(text(result), DATASET_VALUE)
-    assert "written by the gate" in answer["receipt_text"]
+    assert "written by the gate" in text(result)
 
     (line,) = log_lines(tmp_path)
     assert (line["agent"], line["run_id"], line["row_count"]) == ("claude", "run-7", 1)

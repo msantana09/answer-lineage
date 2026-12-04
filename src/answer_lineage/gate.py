@@ -244,8 +244,6 @@ class QueryAnswer(BaseModel):
     """The rows, one JSON object per row inside the untrusted-data envelope."""
     row_count: int
     receipt: Receipt
-    receipt_text: str
-    """The receipt as plain text."""
 
 
 # The ledger, by name
@@ -559,12 +557,7 @@ class Gate:
         ]
         receipt = receipt.model_copy(update={"what_ifs": tuple(what_ifs)})
         self._log(receipt, agent, run_id, len(result.rows))
-        return QueryAnswer(
-            answer=envelope(records),
-            row_count=len(result.rows),
-            receipt=receipt,
-            receipt_text=render_text(receipt),
-        )
+        return QueryAnswer(answer=envelope(records), row_count=len(result.rows), receipt=receipt)
 
     def _swaps(self, date_swap: DateSwap) -> list[tuple[str, str]]:
         """The swaps a what-if makes: each other date column of a table, in the schema's order,
@@ -743,8 +736,11 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
         answer = await anyio.to_thread.run_sync(
             gate.run_query, sql, question, token.client_id, run_id
         )
+        # Each part once per form: a client that passes the structured answer on, as Claude Code
+        # does, sends its agent no second copy of the receipt as text.
+        text = f"{answer.answer}\n\n{render_text(answer.receipt)}"
         return CallToolResult(
-            content=[TextContent(type="text", text=f"{answer.answer}\n\n{answer.receipt_text}")],
+            content=[TextContent(type="text", text=text)],
             structured_content=answer.model_dump(mode="json"),
         )
 
