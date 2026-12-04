@@ -35,13 +35,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
-from sqlglot import exp
+from sqlglot import exp, parse_one
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from answer_lineage.calls import (
+    DATE_PARSES,
     DIALECT,
     ColumnRead,
     DateSwap,
@@ -51,6 +52,7 @@ from answer_lineage.calls import (
     executed_sql,
     executed_tree,
     extract_calls,
+    parsing_call,
 )
 from answer_lineage.ledger import Ledger, Row, load_ledger, load_schema
 from answer_lineage.receipt import (
@@ -328,7 +330,11 @@ AS_WRITTEN = "as written"
 
 
 def what_if_sql(
-    tree: exp.Query, schema: Schema, date_swap: DateSwap, swaps: Sequence[tuple[str, str]]
+    tree: exp.Query,
+    schema: Schema,
+    date_swap: DateSwap,
+    swaps: Sequence[tuple[str, str]],
+    formats: Mapping[str, str],
 ) -> str:
     """One query computing a checked query's answer as written and with each swap made.
 
@@ -353,10 +359,13 @@ def what_if_sql(
     A copy's CTEs are renamed, to names no other CTE has, since the generated SQL holds every
     branch's CTEs in one WITH.
 
-    The swap is made whatever the query does with the column's values. An expression written for
-    one column's format, such as `substr(DATE_RECEIVED, 7, 4)` on `MM/dd/yyyy` dates, reads the
-    other column's values in their own format, which may differ; the receipt lists each column
-    with its format, so a reader can see the mismatch.
+    `formats` holds the format the ledger records for each date column, as `table.COLUMN`. A
+    to_date or to_timestamp of the swap's column (`DateSwap.parses`) whose format is the one
+    recorded for that column parses with the format recorded for the other column in its branch,
+    when the ledger records one. Any other expression written for one column's format, such as
+    `substr(DATE_RECEIVED, 7, 4)` on `MM/dd/yyyy` dates, or a parse with a format of the agent's
+    own, reads the other column's values in their own format, which may differ; the receipt lists
+    each column with its format, so a reader can see the mismatch.
     """
     branches: list[tuple[str, tuple[str, str] | None]] = [(AS_WRITTEN, None)]
     branches += [(f"{other} in place of {column}", (column, other)) for column, other in swaps]
@@ -366,10 +375,21 @@ def what_if_sql(
         branch = executed_tree(tree, schema)
         if index:
             _rename_ctes(branch, f"_what_if_{index}", taken)
+        parses = list(branch.find_all(*DATE_PARSES))
+        swapped: list[exp.Column] = []
         if date_swap.reads is None:
             _swap_everywhere(branch, date_swap.columns, swap)
         elif swap is not None:
-            _swap_in_place(branch, date_swap.reads, swap)
+            swapped = _swap_in_place(branch, date_swap.reads, swap)
+        if swap is not None:
+            # A parse the swap reaches: one in the calls (or, swapped in every use, anywhere in
+            # the query), or one whose whole argument was swapped where it stands, as in an
+            # ORDER BY term the calls are tied to.
+            calls = [
+                parses[parse.position] for parse in date_swap.parses if parse.column == swap[0]
+            ]
+            calls += [call for column in swapped if (call := parsing_call(column)) is not None]
+            _swap_formats(calls, swap, formats)
         source = exp.Subquery(this=branch, alias=exp.TableAlias(this=exp.to_identifier("what_if")))
         labelled = exp.alias_(exp.Literal.string(label), WHAT_IF_COLUMN)
         selects.append(exp.select(labelled, exp.Star()).from_(source))
@@ -379,10 +399,36 @@ def what_if_sql(
     return query.sql(dialect=DIALECT, comments=False)
 
 
-def _swap_in_place(branch: exp.Query, reads: Sequence[ColumnRead], swap: tuple[str, str]) -> None:
-    """Make each of `reads` that reads the swap's column read the other column instead."""
+def _swap_formats(
+    calls: Sequence[exp.TsOrDsToDate | exp.StrToTime],
+    swap: tuple[str, str],
+    formats: Mapping[str, str],
+) -> None:
+    """Make each of `calls` written with the swap's column's recorded format parse with the other
+    column's recorded format instead; nothing when the ledger records either none."""
+    column, other = swap
+    if column not in formats or other not in formats:
+        return
+    for call in calls:
+        if call.args.get("format") == _written_format(call, formats[column]):
+            call.set("format", _written_format(call, formats[other]))
+
+
+def _written_format(call: exp.Func, written: str) -> exp.Expr | None:
+    """A format as sqlglot holds it in a call of `call`'s kind; None for the call's default."""
+    name = "TO_DATE" if isinstance(call, exp.TsOrDsToDate) else "TO_TIMESTAMP"
+    literal = exp.Literal.string(written).sql(dialect=DIALECT)
+    return parse_one(f"{name}(x, {literal})", dialect=DIALECT).args.get("format")
+
+
+def _swap_in_place(
+    branch: exp.Query, reads: Sequence[ColumnRead], swap: tuple[str, str]
+) -> list[exp.Column]:
+    """Make each of `reads` that reads the swap's column read the other column instead; return
+    the references that now read it."""
     column, other = swap
     references = list(branch.find_all(exp.Column))
+    swapped_in: list[exp.Column] = []
     for read in reads:
         if read.column != column:
             continue
@@ -398,6 +444,8 @@ def _swap_in_place(branch: exp.Query, reads: Sequence[ColumnRead], swap: tuple[s
             reference.replace(exp.alias_(swapped, exp.to_identifier(reference.name)))
         else:
             reference.replace(swapped)
+            swapped_in.append(swapped)
+    return swapped_in
 
 
 def _swap_everywhere(
@@ -545,7 +593,8 @@ class Gate:
             "sql": "",
         }
         try:
-            written["sql"] = sql = what_if_sql(tree, self.schema, date_swap, swaps)
+            formats = {date.column: date.format for date in columns if date.format is not None}
+            written["sql"] = sql = what_if_sql(tree, self.schema, date_swap, swaps, formats)
         except Exception as error:
             return WhatIf(**written, status="failed", result=_error(error), row_count=None)
         try:

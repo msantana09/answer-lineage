@@ -298,6 +298,70 @@ async def test_each_date_call_has_a_what_if_unless_sql_ties_calls_together(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("sql", "parses"),
+    [
+        # Swapped where it stands.
+        ("SELECT MIN(to_date(DATE_RECEIVED, 'MM/dd/yyyy')) AS f FROM mdrfoi", 1),
+        # Swapped in every use, read through a CTE.
+        (
+            "WITH x AS (SELECT DATE_RECEIVED AS d FROM mdrfoi) "
+            "SELECT MIN(to_timestamp((d), 'MM/dd/yyyy')) AS f FROM x",
+            1,
+        ),
+        # Swapped in every use for the outer call: the CTE's parse reads the swapped-in values.
+        (
+            "WITH x AS (SELECT to_date(DATE_RECEIVED, 'MM/dd/yyyy') AS d FROM mdrfoi) "
+            "SELECT MIN(d) AS f FROM x",
+            1,
+        ),
+        # Every parse of the column moves with it, a parse in another call's fragment too.
+        (
+            "WITH x AS (SELECT DATE_RECEIVED AS d, DATE_REPORT AS r FROM mdrfoi) "
+            "SELECT MIN(to_date(d, 'MM/dd/yyyy')) AS f, "
+            "MAX(datediff(to_date(r, 'MM/dd/yyyy'), to_date(d, 'MM/dd/yyyy'))) AS g FROM x",
+            2,
+        ),
+        # A parse of a lateral alias of the column.
+        ("SELECT DATE_RECEIVED AS d, to_date(d, 'MM/dd/yyyy') AS day FROM mdrfoi", 1),
+        # Two parses of one lateral alias read one reference, so they move together.
+        (
+            "SELECT DATE_RECEIVED AS d, to_date(d, 'MM/dd/yyyy') AS day, "
+            "year(to_date(d, 'MM/dd/yyyy')) AS y FROM mdrfoi",
+            2,
+        ),
+        # An ORDER BY term tied to the grouping moves with it.
+        (
+            "SELECT to_date(DATE_RECEIVED, 'MM/dd/yyyy') AS d, COUNT(*) AS n FROM mdrfoi "
+            "GROUP BY to_date(DATE_RECEIVED, 'MM/dd/yyyy') "
+            "ORDER BY to_date(DATE_RECEIVED, 'MM/dd/yyyy')",
+            3,
+        ),
+        # A format other than the column's recorded one is the agent's own, and stays.
+        ("SELECT MIN(to_date(DATE_RECEIVED, 'dd.MM.yyyy')) AS f FROM mdrfoi", 0),
+    ],
+)
+async def test_a_what_if_parses_a_swapped_in_date_column_with_its_own_recorded_format(
+    tmp_path: Path, sql: str, parses: int
+):
+    engine = RecordingEngine()
+    async with serving(engine, tmp_path) as url, agent(url, CLAUDE) as client:
+        result = await client.call_tool("run_query", {"sql": sql, "question": "q"})
+
+    facility = "mdrfoi.DATE_FACILITY_AWARE in place of mdrfoi.DATE_RECEIVED"
+    swapped = []
+    for what_if in structured(result)["receipt"]["what_ifs"]:
+        assert what_if["status"] == "answered", what_if["result"]
+        check_statement(what_if["sql"], SCHEMA)
+        branches = what_if["sql"].split(" UNION ALL ")
+        assert "HH:mm" not in branches[0]
+        swapped += [branch for branch in branches if f"'{facility}'" in branch]
+    assert swapped
+    for branch in swapped:
+        assert branch.count("'yyyy/MM/dd HH:mm:ss.SSS'") == parses, branch
+
+
+@pytest.mark.anyio
 async def test_a_what_if_whose_label_column_repeats_an_output_name_is_failed(tmp_path: Path):
     class WarehouseNames(RecordingEngine):
         """Names a what-if's columns as the warehouse would: its label, then the query's."""

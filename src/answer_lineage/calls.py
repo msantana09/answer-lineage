@@ -116,6 +116,21 @@ class ColumnRead:
 
 
 @dataclass(frozen=True)
+class DateParse:
+    """A to_date or to_timestamp call in a checked tree that parses a date column with a format
+    written as a string: its whole first argument reads the column's values unchanged."""
+
+    position: int
+    """The call's place among the tree's to_date and to_timestamp calls, in
+    `find_all(*DATE_PARSES)` order, which `executed_tree` keeps."""
+    column: str
+    """The date column it parses, as `table.COLUMN`, read through CTEs and subqueries too."""
+    read_at: int | None
+    """The place of the reference it parses, as `ColumnRead.position` counts it, when that
+    reference is written as a column, or stands for one, as a lateral alias does."""
+
+
+@dataclass(frozen=True)
 class DateSwap:
     """Date calls whose date columns can be swapped for others together, and where.
 
@@ -133,6 +148,9 @@ class DateSwap:
     columns: tuple[str, ...]
     """The date columns the calls rest on, sorted."""
     reads: tuple[ColumnRead, ...] | None
+    parses: tuple[DateParse, ...]
+    """The parses of `columns` a swap changes the values of: those of the references in `reads`,
+    wherever the parse is written, or, when `reads` is None, every parse of them in the query."""
 
 
 @dataclass(frozen=True)
@@ -420,6 +438,7 @@ _WRITTEN_COLUMN = "written_column"
 # An ORDER BY term holds the places of its columns, as qualify can put an output's name in its
 # place (see `_Extractor._ordered_reads`).
 _WRITTEN_AT = "written_at"
+_WRITTEN_PARSE_AT = "written_parse_at"
 _WRITTEN_ORDER_AT = "written_order_at"
 
 # The nodes a SELECT reads rows from, and the `meta` key that holds the position of each among
@@ -1108,8 +1127,9 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
     a fragment renders the same from the executed SQL. Aliases, columns and starred select lists
     are marked with what was written, so a fragment can be rendered without the names qualify
     makes, and each source with its place in `tree`, so a refusal can name it as written. Each
-    column, and each ORDER BY term's columns, are marked with their places in `tree`, so a
-    what-if can swap a column where the query wrote it (see `DateSwap`).
+    column, each ORDER BY term's columns, and each to_date and to_timestamp call are marked with
+    their places in `tree`, so a what-if can swap a column, and the format a call parses it
+    with, where the query wrote them (see `DateSwap`).
     """
     qualified = tree.copy()
     for index, source in enumerate(qualified.find_all(*_SOURCE_NODES)):
@@ -1118,6 +1138,8 @@ def _qualify(tree: exp.Query, schema: Schema) -> exp.Query:
         column.meta[_WRITTEN_AT] = position
         if isinstance(column.this, exp.Identifier):
             column.meta[_WRITTEN_COLUMN] = column.name
+    for position, call in enumerate(qualified.find_all(*DATE_PARSES)):
+        call.meta[_WRITTEN_PARSE_AT] = position
     for ordered in qualified.find_all(exp.Ordered):
         ordered.meta[_WRITTEN_ORDER_AT] = [
             column.meta[_WRITTEN_AT] for column in ordered.find_all(exp.Column)
@@ -1189,6 +1211,33 @@ class _Origin:
         return next(iter(self.columns)) if self.direct and len(self.columns) == 1 else None
 
 
+DATE_PARSES = (exp.TsOrDsToDate, exp.StrToTime)  # to_date, to_timestamp
+
+
+def parsing_call(column: exp.Column) -> exp.TsOrDsToDate | exp.StrToTime | None:
+    """The to_date or to_timestamp call whose first argument is this reference, inside
+    parentheses or not, when the call's format is written as a string."""
+    value: exp.Expr = column
+    while isinstance(value.parent, exp.Paren):
+        value = value.parent
+    call = value.parent
+    if not isinstance(call, DATE_PARSES) or value.arg_key != "this":
+        return None
+    return call if _parsed_column(call) is column else None
+
+
+def _parsed_column(call: exp.TsOrDsToDate | exp.StrToTime) -> exp.Column | None:
+    """The reference a to_date or to_timestamp call parses, when its whole first argument is one,
+    inside parentheses or not, and its format is written as a string."""
+    written = call.args.get("format")
+    if not (isinstance(written, exp.Literal) and written.is_string):
+        return None
+    value = call.this
+    while isinstance(value, exp.Paren):
+        value = value.this
+    return value if isinstance(value, exp.Column) else None
+
+
 def _date_fragment(column: exp.Column) -> exp.Expr | None:
     """The expression that handles a date column at this reference, if any.
 
@@ -1249,6 +1298,7 @@ class _Extractor:
         }
         self.query_scopes = {id(scope.expression): scope for scope in scopes}
         root = scopes[-1].expression
+        self.root = root
         # The names the query itself gives its sources; any other qualifier is one qualify made.
         self.written_names = {table.name.lower() for table in root.find_all(exp.Table)} | {
             alias.meta[_WRITTEN_TABLE_ALIAS].name.lower()
@@ -1665,6 +1715,20 @@ class _Extractor:
                 reads.append(read)
         return reads, complete
 
+    def _date_parses(self) -> list[DateParse]:
+        """The to_date and to_timestamp calls in the query that parse a date column with a
+        format."""
+        parses: list[DateParse] = []
+        for call in self.root.find_all(*DATE_PARSES):
+            column = _parsed_column(call)
+            position = call.meta.get(_WRITTEN_PARSE_AT)
+            if column is None or position is None:
+                continue
+            origin = self._origin(column)
+            if origin is not None and origin.column in self.profile.dates:
+                parses.append(DateParse(position, origin.column, column.meta.get(_WRITTEN_AT)))
+        return parses
+
     def _column_read(self, column: exp.Column, origin: _Origin) -> ColumnRead | None:
         """The reference as a `ColumnRead`, if it reads a served table's column as written."""
         source = self._column_source(column)
@@ -1783,6 +1847,7 @@ class _Extractor:
                 incomplete.add(root(index))
         swaps: list[DateSwap] = []
         everywhere: dict[tuple[str, ...], int] = {}
+        every_parse = {parse.position: parse for parse in self._date_parses()}
         for group, indexes in groups.items():
             calls = tuple(keys[index][0] for index in indexes)
             dates = {column for call in calls for column in call.columns}
@@ -1790,13 +1855,17 @@ class _Extractor:
             if group not in incomplete and all(self.date_reads[keys[i]][1] for i in indexes):
                 found = [read for index in indexes for read in self.date_reads[keys[index]][0]]
                 unique = {read.position: read for read in [*found, *tied.get(group, [])]}
-                swaps.append(DateSwap(calls, columns, tuple(unique.values())))
+                parses = tuple(p for p in every_parse.values() if p.read_at in unique)
+                swaps.append(DateSwap(calls, columns, tuple(unique.values()), parses))
             elif columns in everywhere:
                 shared = swaps[everywhere[columns]]
-                swaps[everywhere[columns]] = DateSwap((*shared.calls, *calls), columns, None)
+                swaps[everywhere[columns]] = DateSwap(
+                    (*shared.calls, *calls), columns, None, shared.parses
+                )
             else:
                 everywhere[columns] = len(swaps)
-                swaps.append(DateSwap(calls, columns, None))
+                parses = tuple(p for p in every_parse.values() if p.column in columns)
+                swaps.append(DateSwap(calls, columns, None, parses))
         return tuple(swaps)
 
     def _unmodelled(self, scope: Scope) -> None:
