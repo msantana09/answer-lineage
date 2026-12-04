@@ -1025,6 +1025,13 @@ ALLOWED = [
         id="TABLESAMPLE",
     ),
     pytest.param(
+        "SELECT count(*) AS words FROM foitext "
+        "LATERAL VIEW OUTER explode(split(FOI_TEXT, ' ')) t AS word",
+        [count_rows("foitext", fanned_out=True)],
+        ["LATERAL VIEW OUTER EXPLODE(SPLIT(foitext.FOI_TEXT, ' ')) t AS word"],
+        id="LATERAL VIEW OUTER",
+    ),
+    pytest.param(
         "SELECT EVENT_TYPE, DATE_RECEIVED FROM mdrfoi "
         "DISTRIBUTE BY EVENT_TYPE SORT BY DATE_RECEIVED",
         [date("mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED")],

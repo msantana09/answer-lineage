@@ -151,7 +151,7 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
         *("what_ifs", "unbacked"),
     }
     assert {key for entry in receipt["entries"] for key in entry} == {
-        *("kind", "sql", "columns", "backing", "missing", "fanned_out", "backed"),
+        *("kind", "sql", "columns", "backing", "missing", "join_type", "fanned_out", "backed"),
     }
     assert {key for what_if in receipt["what_ifs"] for key in what_if} == {
         *("written_by", "calls", "swapped_in", "columns", "sql", "status", "result"),

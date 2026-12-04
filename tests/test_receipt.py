@@ -260,6 +260,32 @@ def test_a_join_on_one_source_column_is_backed_by_its_row(sql: str, column: str)
 
 
 @pytest.mark.parametrize(
+    ("written", "join_type"),
+    [
+        ("JOIN", "inner"),
+        ("INNER JOIN", "inner"),
+        ("LEFT JOIN", "left"),
+        ("LEFT OUTER JOIN", "left"),
+        ("RIGHT JOIN", "right"),
+        ("FULL OUTER JOIN", "full"),
+        ("LEFT SEMI JOIN", "left semi"),
+        ("SEMI JOIN", "left semi"),
+        ("LEFT ANTI JOIN", "left anti"),
+        ("ANTI JOIN", "left anti"),
+    ],
+)
+def test_a_join_shows_which_rows_it_keeps(written: str, join_type: str):
+    joined = receipt(
+        f"SELECT count(*) AS n FROM mdrfoi m {written} device d "
+        "ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY"
+    )
+    assert entry(joined, "join").join_type == join_type
+    assert entry(joined, "counting").join_type is None
+    line = f"  {join_type} join: mdrfoi.MDR_REPORT_KEY = device.MDR_REPORT_KEY\n"
+    assert line in render_text(joined)
+
+
+@pytest.mark.parametrize(
     ("sql", "rows"),
     [
         (

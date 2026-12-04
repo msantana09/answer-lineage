@@ -75,6 +75,9 @@ class Entry(BaseModel):
     columns: tuple[str, ...]
     backing: tuple[Backing, ...]
     missing: tuple[str, ...]
+    join_type: str | None
+    """For a join: which rows it keeps, `inner`, `left`, `right`, `full`, `left semi` or
+    `left anti`; None for the other kinds."""
     fanned_out: bool | None
     """For counting: whether a join, LATERAL VIEW, explode or UNPIVOT can repeat the rows it
     counts; None for the other kinds."""
@@ -260,6 +263,7 @@ def _entry(kind: EntryKind, call: Call, rows: Sequence[Row], missing: Sequence[s
         columns=call.columns,
         backing=backing,
         missing=tuple(missing),
+        join_type=call.join_type,
         fanned_out=call.fanned_out,
     )
 
@@ -272,7 +276,8 @@ def render_text(receipt: Receipt) -> str:
         lines += ["", "executed sql:", _indent(receipt.executed_sql)]
     lines += ["", "calls:" if receipt.entries else "calls: none extracted"]
     for entry in receipt.entries:
-        lines.append(f"  {entry.kind}: {entry.sql}")
+        label = entry.kind if entry.join_type is None else f"{entry.join_type} join"
+        lines.append(f"  {label}: {entry.sql}")
         if entry.kind in ("code exists", "code meaning"):
             lines[-1] += f" in {entry.columns[0]}"
         lines += [f"    {row.subject} ({row.kind}): {row.statement}" for row in entry.backing]

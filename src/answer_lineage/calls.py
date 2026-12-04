@@ -1886,10 +1886,14 @@ class _Extractor:
         A PIVOT or UNPIVOT names the pivoted source's columns and its own outputs in one clause,
         which the column resolution here does not model, so no call is read inside it but code
         meanings (`_code_meanings`), whose columns name the pivoted source's columns. A
-        TABLESAMPLE reads part of a source's rows.
+        TABLESAMPLE reads part of a source's rows. A LATERAL VIEW OUTER keeps a row, with NULL
+        for the element, for each row whose array is empty or NULL, which a LATERAL VIEW drops.
         """
         for clause in find_all_in_scope(scope.expression, exp.Pivot, exp.TableSample):
             self._unattributed(clause)
+        for lateral in find_all_in_scope(scope.expression, exp.Lateral):
+            if lateral.args.get("outer"):
+                self._unattributed(lateral)
 
     # Fan-out: whether the rows an aggregate reads can repeat, and whose rows they are
 
