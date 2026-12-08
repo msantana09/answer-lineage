@@ -92,7 +92,8 @@ class _SchemaFile(BaseModel):
 
     catalog: str
     schema_: str = Field(alias="schema")
-    tables: dict[str, list[str]]
+    types: dict[str, dict[str, str]]
+    """Each served table's columns in order, each with the type the warehouse stores it as."""
     held_back: dict[str, list[str]]
 
 
@@ -105,5 +106,4 @@ def load_schema(path: Path) -> Schema:
         file = _SchemaFile.model_validate_json(path.read_text(encoding="utf-8"))
     except ValidationError as error:
         raise ValueError(f"{path}: not a table list: {error}") from error
-    tables = {table: tuple(columns) for table, columns in file.tables.items()}
-    return Schema(catalog=file.catalog, schema=file.schema_, tables=tables)
+    return Schema(catalog=file.catalog, schema=file.schema_, tables=file.types)

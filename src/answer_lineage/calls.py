@@ -29,11 +29,12 @@ DIALECT = "databricks"
 
 @dataclass(frozen=True)
 class Schema:
-    """The tables the gate serves: one catalog and schema, and each table's column names."""
+    """The tables the gate serves: one catalog and schema, and each table's columns in order,
+    each with the type the warehouse stores it as (`INT`, `STRING`, `DATE` and so on)."""
 
     catalog: str
     schema: str
-    tables: Mapping[str, tuple[str, ...]]
+    tables: Mapping[str, Mapping[str, str]]
 
     def table_name(self, name: str) -> str | None:
         """The table's name as the schema spells it, matched without regard to case."""
@@ -80,8 +81,9 @@ class Call:
     """For a join: `inner`, `left`, `right`, `full`, `left semi`, `left anti`."""
     value: str | None = None
     """For a code meaning: the code value compared with the coded column, when it is written as a
-    string. None when it is written as a number, which no value of a text column is as written,
-    or as an expression the warehouse computes, such as `upper('d')`, whose `sql` it is."""
+    string, or as a number compared with a number column. None when it is a number compared
+    with a text column, which no value of a text column is as written, or an expression the
+    warehouse computes, such as `upper('d')`, whose `sql` it is."""
     equated: tuple[tuple[str, str], ...] = ()
     """For a join: each pair of different source columns that an equality among the top-level
     AND terms of its conditions equates, as keys (see `_side_source`), each pair sorted, sorted."""
@@ -1106,13 +1108,20 @@ def _conjuncts(condition: exp.Expr) -> list[exp.Expr]:
     return conjuncts
 
 
+def _same_type(left: exp.Expr, right: exp.Expr) -> bool:
+    """Whether two typed values compare without converting either: both text of any kind, or
+    both of one known type."""
+    if all(side.is_type(*exp.DataType.TEXT_TYPES) for side in (left, right)):
+        return True
+    kind = left.type
+    return kind is not None and not kind.is_type(exp.DataType.Type.UNKNOWN) and right.is_type(kind)
+
+
 def _column_types(schema: Schema) -> dict[str, object]:
-    """The schema as sqlglot reads one: every served column is a STRING."""
+    """The schema as sqlglot reads one, each column with its stored type."""
     return {
         schema.catalog: {
-            schema.schema: {
-                table: dict.fromkeys(columns, "STRING") for table, columns in schema.tables.items()
-            }
+            schema.schema: {table: dict(columns) for table, columns in schema.tables.items()}
         }
     }
 
@@ -1434,9 +1443,12 @@ class _Extractor:
                 column = self._coded_column(side)
                 if column is None:
                     continue
+                number_column = side.is_type(*exp.DataType.NUMERIC_TYPES)
                 for value in self._written_values(other):
-                    string = isinstance(value, exp.Literal) and value.is_string
-                    written = value.name if string else None
+                    as_written = isinstance(value, exp.Literal) and (
+                        value.is_string or (value.is_number and number_column)
+                    )
+                    written = value.name if as_written else None
                     call = Call("code meaning", (column,), self._render(value), value=written)
                     self._add(call, comparison)
 
@@ -1973,9 +1985,10 @@ class _Extractor:
         key whatever the profile says. A FULL join needs both.
 
         The join's conditions are its ON and the WHERE links that belong to it (`_join_links`).
-        A key is a bare column that `=` equates with a key of the other side, both compared as
-        text: a cast to a number can make two distinct strings equal ('1' and '01'). `<=>` is no
-        key, since it matches every row whose column is NULL.
+        A key is a bare column that `=` equates with a key of the other side, both of one type, so
+        neither is converted to compare them: a cast of text to a number can make two distinct
+        strings equal ('1' and '01'). `<=>` is no key, since it matches every row whose column
+        is NULL.
         """
         if join.is_semi_or_anti_join:
             return False
@@ -1991,7 +2004,7 @@ class _Extractor:
             if link is None or not isinstance(condition, exp.EQ) or joined not in link.sources:
                 continue
             sides = (condition.this.unnest(), condition.expression.unnest())
-            if not all(side.is_type(*exp.DataType.TEXT_TYPES) for side in sides):
+            if not _same_type(*sides):
                 continue
             for side in sides:
                 if isinstance(side, exp.Column):

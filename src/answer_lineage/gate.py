@@ -276,7 +276,7 @@ def lookup(subject: str, schema: Schema, ledger: Ledger) -> LookupAnswer:
     if table is None:
         return nothing
     if not dot:
-        columns = schema.tables[table]
+        columns = tuple(schema.tables[table])
         rows = [row for column in columns for row in ledger.about(f"{table}.{column}")]
         rows += _coverage_rows(ledger, {f"{table}.{column}" for column in columns})
         return LookupAnswer(subject=table, columns=columns, rows=_ledger_rows(rows))

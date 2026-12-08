@@ -606,7 +606,14 @@ tables = {t: json.loads((PARTS / f"{t}.columns.json").read_text()) for t in DATA
 held_back = {t: json.loads((PARTS / f"{t}.columns.json").read_text()) for t in DICTIONARIES}
 (OUT / "maude.json").write_text(
     json.dumps(
-        {"catalog": CATALOG, "schema": SCHEMA, "tables": tables, "held_back": held_back}, indent=2
+        {
+            "catalog": CATALOG,
+            "schema": SCHEMA,
+            # Every MAUDE column is loaded as STRING.
+            "types": {t: dict.fromkeys(columns, "STRING") for t, columns in tables.items()},
+            "held_back": held_back,
+        },
+        indent=2,
     )
     + "\n"
 )

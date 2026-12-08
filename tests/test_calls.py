@@ -17,32 +17,50 @@ SCHEMA = Schema(
     catalog="main",
     schema="maude",
     tables={
-        "mdrfoi": (
-            "MDR_REPORT_KEY",
-            "DATE_RECEIVED",
-            "DATE_OF_EVENT",
-            "EVENT_TYPE",
-            "REPORT_SOURCE_CODE",
-        ),
-        "device": ("MDR_REPORT_KEY", "DEVICE_REPORT_PRODUCT_CODE", "BRAND_NAME"),
-        "patient": ("MDR_REPORT_KEY", "PATIENT_SEQUENCE_NUMBER", "SEQUENCE_NUMBER_OUTCOME"),
-        "foitext": ("MDR_REPORT_KEY", "TEXT_TYPE_CODE", "FOI_TEXT"),
-        "foidevproblem": ("MDR_REPORT_KEY", "DEVICE_PROBLEM_CODE"),
-        "patientproblemcode": ("MDR_REPORT_KEY", "PATIENT_SEQUENCE_NO", "PROBLEM_CODE"),
+        **{
+            table: dict.fromkeys(columns, "STRING")
+            for table, columns in {
+                "mdrfoi": (
+                    "MDR_REPORT_KEY",
+                    "DATE_RECEIVED",
+                    "DATE_OF_EVENT",
+                    "EVENT_TYPE",
+                    "REPORT_SOURCE_CODE",
+                ),
+                "device": ("MDR_REPORT_KEY", "DEVICE_REPORT_PRODUCT_CODE", "BRAND_NAME"),
+                "patient": (
+                    "MDR_REPORT_KEY",
+                    "PATIENT_SEQUENCE_NUMBER",
+                    "SEQUENCE_NUMBER_OUTCOME",
+                ),
+                "foitext": ("MDR_REPORT_KEY", "TEXT_TYPE_CODE", "FOI_TEXT"),
+                "foidevproblem": ("MDR_REPORT_KEY", "DEVICE_PROBLEM_CODE"),
+                "patientproblemcode": ("MDR_REPORT_KEY", "PATIENT_SEQUENCE_NO", "PROBLEM_CODE"),
+            }.items()
+        },
+        "flights": {
+            "FlightDate": "DATE",
+            "Cancelled": "INT",
+            "Origin": "STRING",
+            "OriginAirportID": "INT",
+        },
+        "airports": {"code": "STRING", "description": "STRING"},
+        "airport_ids": {"code": "INT", "description": "STRING"},
     },
 )
 
 PROFILE = Profile(
-    dates=frozenset({"mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_OF_EVENT"}),
+    dates=frozenset({"mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_OF_EVENT", "flights.FlightDate"}),
     coded=frozenset(
         {
             "mdrfoi.EVENT_TYPE",
             "mdrfoi.REPORT_SOURCE_CODE",
             "foitext.TEXT_TYPE_CODE",
             "foidevproblem.DEVICE_PROBLEM_CODE",
+            "flights.Cancelled",
         }
     ),
-    unique=frozenset({"mdrfoi.MDR_REPORT_KEY"}),
+    unique=frozenset({"mdrfoi.MDR_REPORT_KEY", "airports.code", "airport_ids.code"}),
 )
 
 
@@ -1409,6 +1427,43 @@ ALLOWED = [
         ],
         [],
         id="a number compared with a coded column",
+    ),
+    pytest.param(
+        "SELECT count(*) AS cancelled FROM flights WHERE Cancelled = 1",
+        [
+            filter_("flights.Cancelled = 1", "flights.Cancelled"),
+            Call("code meaning", ("flights.Cancelled",), "1", value="1"),
+            count_rows("flights", fanned_out=False),
+        ],
+        [],
+        id="a number compared with a number column's codes",
+    ),
+    pytest.param(
+        "SELECT count(*) AS flights FROM flights f "
+        "JOIN airport_ids a ON f.OriginAirportID = a.code",
+        [
+            join(
+                "flights.OriginAirportID = airport_ids.code",
+                "airport_ids.code",
+                "flights.OriginAirportID",
+            ),
+            count_rows("airport_ids", "flights", fanned_out=False),
+        ],
+        [],
+        id="join key of two number columns",
+    ),
+    pytest.param(
+        "SELECT count(*) AS flights FROM flights f JOIN airports a ON f.OriginAirportID = a.code",
+        [
+            join(
+                "flights.OriginAirportID = airports.code",
+                "airports.code",
+                "flights.OriginAirportID",
+            ),
+            count_rows("airports", "flights", fanned_out=True),
+        ],
+        [],
+        id="join key of a number column and a text column",
     ),
     pytest.param(
         "SELECT count(*) AS n FROM (SELECT * FROM device) JOIN (SELECT * FROM device) "

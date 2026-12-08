@@ -650,7 +650,6 @@ table_types = {FLIGHTS: TYPES, **{t: LOOKUP_TYPES for t in LOOKUP_TABLES}}
         {
             "catalog": CATALOG,
             "schema": SCHEMA,
-            "tables": {t: list(types) for t, types in table_types.items()},
             "types": table_types,
             "held_back": {},
         },

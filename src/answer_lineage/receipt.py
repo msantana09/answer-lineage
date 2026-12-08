@@ -182,7 +182,8 @@ def _entries(call: Call, schema: Schema, ledger: Ledger) -> list[Entry]:
 
     - A code meaning gives two entries. First code exists: is the value one the coded column
       holds? It is backed by the measured row on `table.COLUMN = 'value'`, matched on the value
-      as written. A number is no value of a text column as written, so it has no such row. Then
+      as written. A number compared with a text column is no value of it as written, so it has no
+      such row. Then
       code meaning, backed only by a row on that subject that states what the value means, of
       any kind but measured.
     - A filter or date call is backed by the column row of every source column it rests on.
