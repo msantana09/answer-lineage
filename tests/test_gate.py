@@ -26,12 +26,16 @@ from answer_lineage.gate import (
     gate_app,
     load_settings,
 )
+from answer_lineage.glossary import load_glossary
 from answer_lineage.ledger import load_ledger, load_schema
 from answer_lineage.receipt import NOTHING_ON_RECORD, UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = load_schema(ROOT / "schema" / "maude.json")
 LEDGER = load_ledger(ROOT / "ledger" / "maude.jsonl")
+GLOSSARY = load_glossary(
+    ROOT / "glossary" / "flights.json", load_schema(ROOT / "schema" / "flights.json")
+)
 
 CLAUDE = "a1" * 32
 CODEX = "b2" * 32
@@ -78,7 +82,7 @@ def settings(receipts_dir: Path) -> Settings:
 @asynccontextmanager
 async def serving(engine: RecordingEngine, receipts_dir: Path) -> AsyncIterator[str]:
     """The gate's app served by uvicorn on loopback; yields its MCP URL."""
-    gate = Gate(SCHEMA, LEDGER, engine, receipts_dir)
+    gate = Gate(SCHEMA, LEDGER, GLOSSARY, engine, receipts_dir)
     app = gate_app(settings(receipts_dir), gate)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
     async with anyio.create_task_group() as tasks:
@@ -93,7 +97,7 @@ async def serving(engine: RecordingEngine, receipts_dir: Path) -> AsyncIterator[
 
 
 @asynccontextmanager
-async def agent(url: str, token: str, run_id: str | None = None) -> AsyncIterator[Client]:
+async def agent(url: str, token: str, run_id: str | None = "run-1") -> AsyncIterator[Client]:
     headers = {"Authorization": f"Bearer {token}"}
     if run_id is not None:
         headers[RUN_HEADER] = run_id
@@ -174,11 +178,14 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     (line,) = log_lines(tmp_path)
     assert (line["agent"], line["run_id"], line["row_count"]) == ("claude", "run-7", 1)
     assert datetime.fromisoformat(line["at"]).utcoffset() == timedelta(0)
-    assert set(line) == {"agent", "run_id", "at", "row_count", "receipt"}
+    assert line["kind"] == "query"
+    assert line["answer"] == answer["answer"]
+    assert set(line) == {"kind", "agent", "run_id", "at", "row_count", "answer", "receipt"}
     assert set(line["receipt"]) == set(receipt)
     assert "result" not in line["receipt"]["what_ifs"][0]
     assert line["receipt"]["question"] == "by year"
-    assert DATASET_VALUE not in json.dumps(line)
+    # The rows as the agent saw them: a dataset value only ever inside the envelope.
+    assert only_enveloped(json.dumps(line, ensure_ascii=False), DATASET_VALUE)
 
 
 @pytest.mark.anyio
@@ -429,7 +436,7 @@ async def test_a_failed_what_if_is_on_the_receipt_and_the_answer_still_returns(t
     assert only_enveloped(what_if["result"], DATASET_VALUE)
     assert answer["row_count"] == 1
     (line,) = log_lines(tmp_path)
-    assert (line["agent"], line["run_id"]) == ("codex", None)
+    assert (line["agent"], line["run_id"]) == ("codex", "run-1")
 
 
 @pytest.mark.anyio
@@ -475,6 +482,45 @@ async def test_requests_without_a_token_or_from_another_host_are_turned_away(
     async with serving(RecordingEngine(), tmp_path) as url, httpx2.AsyncClient() as http:
         response = await http.post(url, json=request, headers={**accept, **headers})
     assert response.status_code == status
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("run_query", {"sql": BY_YEAR, "question": "by year"}),
+        ("search_glossary", {"words": "on time"}),
+        ("lookup", {"subject": "mdrfoi"}),
+    ],
+)
+async def test_a_call_without_a_run_id_is_refused_and_records_nothing(
+    tmp_path: Path, tool: str, arguments: dict[str, str]
+):
+    engine = RecordingEngine()
+    async with serving(engine, tmp_path) as url, agent(url, CLAUDE, run_id=None) as client:
+        result = await client.call_tool(tool, arguments)
+
+    assert result.is_error and "refused: the call carries no run id" in text(result)
+    assert engine.statements == []
+    assert not (tmp_path / "receipts.jsonl").exists()
+
+
+@pytest.mark.anyio
+async def test_a_glossary_search_answers_with_its_entries_and_is_recorded(tmp_path: Path):
+    async with serving(RecordingEngine(), tmp_path) as url, agent(url, CODEX) as client:
+        on_time = await client.call_tool("search_glossary", {"words": "on time"})
+        summer = await client.call_tool("search_glossary", {"words": "summer"})
+
+    (measure,) = [e for e in structured(on_time)["entries"] if e["name"] == "On-time rate"]
+    assert measure["kind"] == "certified measure"
+    assert measure["calculation"]["top"] == "ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0"
+    assert "underneath, every row; the period taken on FlightDate" in text(on_time)
+    assert structured(summer)["entries"] == []
+    assert text(summer) == "nothing in the glossary for 'summer'"
+    first, second = log_lines(tmp_path)
+    assert (first["kind"], first["agent"], first["run_id"]) == ("search", "codex", "run-1")
+    assert "On-time rate" in first["entries"]
+    assert (second["words"], second["entries"]) == ("summer", [])
 
 
 @pytest.mark.anyio

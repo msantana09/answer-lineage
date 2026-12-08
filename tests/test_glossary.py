@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from answer_lineage.glossary import Calculation, load_glossary
+from answer_lineage.glossary import Calculation, load_glossary, search
 from answer_lineage.ledger import load_schema
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +26,36 @@ def test_certified_measures_hold_their_signed_off_calculations() -> None:
             table="flights", top="Cancelled = 1", bottom=None, period="FlightDate"
         ),
     }
+
+
+@pytest.mark.parametrize(
+    ("words", "matched_by_name"),
+    [
+        ("cancelled", ["Cancellation", "Cancellation reason", "Cancellation rate"]),
+        ("delays", ["Delay", "Delay cause"]),
+        (
+            "on-time",
+            [
+                "Local time",
+                "Scheduled departure time",
+                "Actual departure time",
+                "Scheduled arrival time",
+                "Actual arrival time",
+                "On-time rate",
+            ],
+        ),
+        ("summer", []),
+    ],
+)
+def test_a_search_finds_word_forms_and_puts_name_matches_first(words, matched_by_name) -> None:
+    glossary = load_glossary(GLOSSARY_FILE, SCHEMA)
+
+    names = [entry.name for entry in search(glossary, words)]
+
+    assert names[: len(matched_by_name)] == matched_by_name
+    assert not set(names[len(matched_by_name) :]) & set(matched_by_name)
+    if not matched_by_name:
+        assert names == []
 
 
 @pytest.mark.parametrize(
