@@ -76,6 +76,8 @@ ALL_MONTHS = len(TO_RUN) == len(EXPECTED_ROWS)
 if ALL_MONTHS and sum(EXPECTED_ROWS.values()) != TOTAL_ROWS:
     raise ValueError("the monthly row counts do not add up to the total")
 
+# The lookup files are Latin-1: L_AIRPORT.csv holds a 0xCD byte, which is not valid UTF-8.
+LOOKUP_ENCODING = "ISO-8859-1"
 LOOKUP_TABLES = {
     "carriers": "L_UNIQUE_CARRIERS.csv",
     "airports": "L_AIRPORT.csv",
@@ -131,7 +133,7 @@ TRAILING = "_end"
 
 DATE_COLUMN = "FlightDate"
 # Whole numbers by definition: INT, and the load fails if a value is not one. The flags are 0 or 1.
-FLAGS =["DepDel15", "ArrDel15", "Cancelled", "Diverted", "DivReachedDest"]
+FLAGS = ["DepDel15", "ArrDel15", "Cancelled", "Diverted", "DivReachedDest"]
 INT_CODES = [
     "Year",
     "Quarter",
@@ -225,13 +227,13 @@ def sql_str(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def read_csv(path: Path | str, columns: list[str]) -> str:
+def read_csv(path: Path | str, columns: list[str], encoding: str = "UTF-8") -> str:
     """SQL reading a quoted, comma-separated file with a header as text, failing on a bad row."""
     ddl = ", ".join(f"`{c}` STRING" for c in columns)
     return (
         f"read_files({sql_str(str(path))}, format => 'csv', schema => {sql_str(ddl)}, "
         "header => true, sep => ',', quote => '\"', escape => '\"', mode => 'FAILFAST', "
-        "schemaEvolutionMode => 'none')"
+        f"schemaEvolutionMode => 'none', encoding => {sql_str(encoding)})"
     )
 
 
@@ -440,9 +442,10 @@ for table, file_name in LOOKUP_TABLES.items():
     path = LOOKUPS / file_name
     spark.sql(
         f"CREATE OR REPLACE TABLE {fq(table)} AS SELECT NULLIF(code, '') AS code, "
-        f"NULLIF(description, '') AS description FROM {read_csv(path, ['code', 'description'])}"
+        "NULLIF(description, '') AS description FROM "
+        + read_csv(path, ["code", "description"], LOOKUP_ENCODING)
     )
-    file_rows = len(path.read_text(encoding="utf-8").splitlines()) - 1
+    file_rows = len(path.read_text(encoding=LOOKUP_ENCODING).splitlines()) - 1
     rows = spark.sql(f"SELECT count(*) AS n FROM {fq(table)}").collect()[0].n
     report(f"lookup {table}: {rows:,} rows vs file lines minus header {file_rows:,}")
     if rows != file_rows:
