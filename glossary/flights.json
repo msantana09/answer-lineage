@@ -1,0 +1,241 @@
+{
+  "sources": {
+    "field_list": {
+      "title": "BTS field list for the marketing carrier on-time table",
+      "url": "https://www.transtats.bts.gov/Fields.asp?gnoyr_VQ=FGK"
+    },
+    "delay_causes": {
+      "title": "BTS delay cause page: a flight is late when it arrives 15 or more minutes after its schedule, and delay minutes are counted for late flights only",
+      "url": "https://www.transtats.bts.gov/OT_Delay/OT_DelayCause1.asp?20=E"
+    },
+    "on_time_rule": {
+      "title": "14 CFR Part 234 and the BTS on-time table note: on time, cancelled and diverted",
+      "url": "https://www.ecfr.gov/current/title-14/chapter-II/subchapter-A/part-234"
+    },
+    "steward": {
+      "title": "Data steward's decision: on time means reaching the gate; cancelled and diverted flights count as not on time and stay out of delay minutes",
+      "url": null
+    }
+  },
+  "terms": [
+    {
+      "group": "Flight",
+      "name": "Flight",
+      "definition": "One scheduled nonstop flight by one airline on one date, from one airport to another. Each row of the data is one flight, whether it flew, was cancelled or was diverted.",
+      "columns": ["flights.FlightDate", "flights.Flights"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Flight",
+      "name": "Flight number",
+      "definition": "Each flight has two: the number the brand sold it under, and the operating airline's own number for the same flight. Either can repeat on different dates and routes.",
+      "columns": ["flights.Flight_Number_Marketing_Airline", "flights.Flight_Number_Operating_Airline"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Flight",
+      "name": "Brand (marketing airline)",
+      "definition": "The airline whose name the flight was sold under, with its branded regional partners: a Delta Connection flight flown by SkyWest belongs to the Delta brand. \"Delta\" in a question can mean the brand or the operating airline, so the agent asks which.",
+      "columns": ["flights.Marketing_Airline_Network"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Flight",
+      "name": "Operating airline",
+      "definition": "The airline that actually flew the flight with its own crew and plane. The SkyWest-flown Delta Connection flight belongs to SkyWest here.",
+      "columns": ["flights.Operating_Airline"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Flight",
+      "name": "Aircraft",
+      "definition": "The plane, identified by its tail number.",
+      "columns": ["flights.Tail_Number"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Flight",
+      "name": "Distance",
+      "definition": "Miles between the origin and destination airports.",
+      "columns": ["flights.Distance"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Airport",
+      "name": "Airport",
+      "definition": "An airport, identified by its three-letter code, with its city and state.",
+      "columns": [
+        "flights.Origin",
+        "flights.Dest",
+        "flights.OriginCityName",
+        "flights.DestCityName",
+        "flights.OriginState",
+        "flights.DestState"
+      ],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Airport",
+      "name": "Origin airport",
+      "definition": "Where the flight was scheduled to leave from.",
+      "columns": ["flights.Origin"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Airport",
+      "name": "Destination airport",
+      "definition": "Where the flight was scheduled to arrive.",
+      "columns": ["flights.Dest"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Airport",
+      "name": "City market",
+      "definition": "Airports serving the same city, grouped (for example both Chicago airports). Use it when a question names a city, not an airport.",
+      "columns": ["flights.OriginCityMarketID", "flights.DestCityMarketID"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Airport",
+      "name": "Route",
+      "definition": "One direction from an origin airport to a destination airport. Chicago O'Hare to St. Louis and St. Louis to Chicago O'Hare are two routes.",
+      "columns": ["flights.Origin", "flights.Dest"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Local time",
+      "definition": "Every time in the data is local to its airport, written as hours and minutes. A flight's departure and arrival can be in different time zones.",
+      "columns": [
+        "flights.CRSDepTime",
+        "flights.DepTime",
+        "flights.WheelsOff",
+        "flights.WheelsOn",
+        "flights.CRSArrTime",
+        "flights.ArrTime",
+        "flights.FirstDepTime"
+      ],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Scheduled departure time",
+      "definition": "When the published schedule says the flight leaves the gate.",
+      "columns": ["flights.CRSDepTime"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Actual departure time",
+      "definition": "When the flight left the gate. Wheels-off, the moment it leaves the ground, is a separate time.",
+      "columns": ["flights.DepTime", "flights.WheelsOff"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Scheduled arrival time",
+      "definition": "When the published schedule says the flight reaches the gate.",
+      "columns": ["flights.CRSArrTime"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Actual arrival time",
+      "definition": "When the plane reached the gate and passengers could start getting off. Touchdown (wheels-on) is a separate time and is not the arrival.",
+      "columns": ["flights.ArrTime", "flights.WheelsOn"],
+      "sources": ["steward", "field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Taxi-out, taxi-in",
+      "definition": "Minutes from leaving the gate to wheels-off; minutes from wheels-on to reaching the gate.",
+      "columns": ["flights.TaxiOut", "flights.TaxiIn"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Times",
+      "name": "Calendar periods",
+      "definition": "Date, day of week, month, and quarter. Quarters are calendar quarters: January to March is the first. Seasons and holiday periods are not defined.",
+      "columns": [
+        "flights.FlightDate",
+        "flights.DayOfWeek",
+        "flights.Month",
+        "flights.Quarter",
+        "flights.Year"
+      ],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Delay",
+      "name": "Delay",
+      "definition": "Minutes after the scheduled time, at departure or at arrival; an early flight has a negative delay. Only flights that flew to their destination as scheduled have a delay. Cancelled and diverted flights have none, including a diverted flight that later reached its destination.",
+      "columns": ["flights.DepDelay", "flights.ArrDelay"],
+      "sources": ["steward", "field_list"]
+    },
+    {
+      "group": "Delay",
+      "name": "Late flight",
+      "definition": "A flight that reached the gate 15 minutes or more after its scheduled arrival time.",
+      "columns": ["flights.ArrDel15"],
+      "sources": ["delay_causes", "on_time_rule"]
+    },
+    {
+      "group": "Delay",
+      "name": "Delay cause",
+      "definition": "For late flights only, the late minutes split across five causes: the airline (crew, maintenance, cleaning, fuelling), extreme weather, the national airspace system (air traffic control, ordinary weather, heavy traffic), security, and a late-arriving aircraft from its previous flight.",
+      "columns": [
+        "flights.CarrierDelay",
+        "flights.WeatherDelay",
+        "flights.NASDelay",
+        "flights.SecurityDelay",
+        "flights.LateAircraftDelay"
+      ],
+      "sources": ["delay_causes"]
+    },
+    {
+      "group": "Cancellation and diversion",
+      "name": "Cancellation",
+      "definition": "A scheduled flight that did not fly.",
+      "columns": ["flights.Cancelled"],
+      "sources": ["field_list", "on_time_rule"]
+    },
+    {
+      "group": "Cancellation and diversion",
+      "name": "Cancellation reason",
+      "definition": "Why a flight was cancelled: the airline, weather, the national airspace system, or security.",
+      "columns": ["flights.CancellationCode"],
+      "sources": ["field_list"]
+    },
+    {
+      "group": "Cancellation and diversion",
+      "name": "Diversion",
+      "definition": "A flight that landed somewhere other than its scheduled destination. Some later continue and reach it.",
+      "columns": ["flights.Diverted", "flights.DivReachedDest"],
+      "sources": ["field_list", "on_time_rule"]
+    }
+  ],
+  "measures": [
+    {
+      "name": "On-time rate",
+      "definition": "Of all scheduled flights, the share that reached the gate less than 15 minutes after the scheduled arrival time. Cancelled and diverted flights count as not on time.",
+      "calculation": {
+        "table": "flights",
+        "top": "ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0",
+        "bottom": null,
+        "period": "FlightDate"
+      },
+      "sources": ["steward", "on_time_rule"]
+    },
+    {
+      "name": "Cancellation rate",
+      "definition": "Of all scheduled flights, the share that were cancelled.",
+      "calculation": {
+        "table": "flights",
+        "top": "Cancelled = 1",
+        "bottom": null,
+        "period": "FlightDate"
+      },
+      "sources": ["on_time_rule"]
+    }
+  ]
+}
