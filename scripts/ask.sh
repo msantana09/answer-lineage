@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Ask Claude one question with the gate's two tools and nothing else, then print its answer and
-# the receipt of its last run_query call.
+# Ask Claude one question with the gate's tools and nothing else, then print its answer and the
+# receipt of its last run_query call. When Claude asks you something, answer it with
+# scripts/reply.sh in a second terminal: the run waits for your reply.
 #
 # Usage: scripts/ask.sh '<question>'
 #
@@ -65,7 +66,7 @@ trap 'rm -f "$events"' EXIT
 
 status=0
 claude -p "$1" --tools "" --strict-mcp-config --mcp-config "$root/gate.json" \
-  --allowedTools mcp__gate__search_glossary,mcp__gate__lookup,mcp__gate__run_query --no-chrome --setting-sources "" \
+  --allowedTools mcp__gate__search_glossary,mcp__gate__lookup,mcp__gate__ask,mcp__gate__run_query --no-chrome --setting-sources "" \
   --output-format stream-json --verbose >"$events" || status=$?
 
 # A failed run's stream can end mid-event, so it is printed as written, not parsed.
