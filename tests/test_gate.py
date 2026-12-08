@@ -567,6 +567,10 @@ async def test_lookup_resolves_tables_columns_and_code_values(tmp_path: Path):
     assert [answer["subject"] for answer in hyphenated] == ["device.UDI-DI", "device.UDI-PUBLIC"]
     assert '"subject": "device.UDI-DI"' in hyphenated[0]["rows"]
     assert '"subject": "device.UDI-PUBLIC"' in hyphenated[1]["rows"]
+    lines = log_lines(tmp_path)
+    assert [line["kind"] for line in lines] == ["lookup"] * 10
+    assert (lines[0]["subject"], lines[0]["resolved"]) == ("MDRFOI", "mdrfoi")
+    assert lines[0]["rows"] == table["rows"]
 
 
 @pytest.mark.anyio

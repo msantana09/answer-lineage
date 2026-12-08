@@ -41,8 +41,8 @@ the ledger rows that back it, or nothing on record, printed offline by
 `python -m answer_lineage.receipt <file.sql>`. The gate, `python -m answer_lineage.gate`, serves
 `search_glossary`, `lookup` and `run_query` over MCP to agents holding its tokens: it runs each checked query on the
 warehouse, adds to the receipt what each date call's answer would be with the table's other date
-columns, and appends every glossary search, and every query with its rows and receipt, to a log
-outside the checkout. It has not yet run against a
+columns, and appends every lookup and glossary search, and every query with its rows and receipt, to
+a log outside the checkout. It has not yet run against a
 live warehouse.
 
 ## Layout

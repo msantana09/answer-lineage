@@ -4,8 +4,8 @@ Agents get three tools. `search_glossary` returns the glossary entries that matc
 words. `lookup` returns what the ledger holds about a table, a column or a code value.
 `run_query` checks an agent's query, runs the fully qualified SQL the check regenerates, and
 returns the answer with its receipt. Every request carries a bearer token that names the agent,
-and every tool call a run id; each search, and each answered query with its rows and receipt, is
-appended to the receipt log.
+and every tool call a run id; each lookup and search, and each answered query with its rows and
+receipt, is appended to the receipt log.
 
 Run as `python -m answer_lineage.gate` with `src` on the import path. It reads its settings from
 the environment (`.env.template` lists them), loads the flights schema, ledger and glossary from
@@ -550,6 +550,18 @@ class Gate:
         self.receipt_log = receipts_dir / RECEIPT_LOG
         self.profile = ledger.profile()
 
+    def lookup(self, subject: str, agent: str, run_id: str) -> LookupAnswer:
+        """What the ledger holds about `subject`; the lookup, with the rows as the agent is sent
+        them, is appended to the receipt log."""
+        answer = lookup(subject, self.schema, self.ledger)
+        self._record(
+            "lookup",
+            agent,
+            run_id,
+            {"subject": subject, "resolved": answer.subject, "rows": answer.rows},
+        )
+        return answer
+
     def search_glossary(self, words: str, agent: str, run_id: str) -> SearchAnswer:
         """The glossary entries that share a word with `words`; the search, with the names of the
         entries it returned, is appended to the receipt log."""
@@ -656,7 +668,8 @@ class Gate:
         return marks[0].format if marks else None
 
     def _record(self, kind: str, agent: str, run_id: str, fields: Mapping[str, Any]) -> None:
-        """Append one search or query to the receipt log, with its agent, run id and time."""
+        """Append one lookup, search or query to the receipt log, with its agent, run id and
+        time."""
         line = {
             "kind": kind,
             "agent": agent,
@@ -784,8 +797,7 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
         ],
         ctx: Context,
     ) -> Annotated[CallToolResult, LookupAnswer]:
-        _run_id(ctx)
-        answer = lookup(subject, gate.schema, gate.ledger)
+        answer = gate.lookup(subject, _agent(), _run_id(ctx))
         lines = [] if answer.subject is None else [f"subject: {answer.subject}"]
         if answer.columns:
             lines.append(f"columns: {', '.join(answer.columns)}")
