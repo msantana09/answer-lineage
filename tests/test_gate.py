@@ -380,7 +380,9 @@ async def test_a_question_waits_for_the_askers_reply_and_is_recorded(
             assert (sent.status_code, sent.json()) == (200, expected)
 
     (answer,) = answers
-    assert structured(answer) == expected
+    # A client that shows its agent only the structured form, as Claude Code does, still hands it
+    # the id that answer's based_on cites.
+    assert structured(answer) == {"question_id": question["id"], **expected}
     assert text(answer) == f"Question {question['id']}: {told}"
     (line,) = log_lines(tmp_path)
     assert (line["kind"], line["agent"], line["run_id"]) == ("ask", "codex", "run-1")
@@ -392,6 +394,7 @@ async def test_a_question_waits_for_the_askers_reply_and_is_recorded(
 
 @pytest.mark.anyio
 async def test_only_the_asker_replies_and_only_with_one_of_the_options_or_words(tmp_path: Path):
+    question: dict[str, Any] = {}
     answers: list[CallToolResult] = []
     async with (
         serving(RecordingEngine(), tmp_path) as url,
@@ -436,7 +439,11 @@ async def test_only_the_asker_replies_and_only_with_one_of_the_options_or_words(
         assert unknown.status_code == 404
 
     (answer,) = answers
-    assert structured(answer) == {"option": 1, "words": "June to August"}
+    assert structured(answer) == {
+        "question_id": question["id"],
+        "option": 1,
+        "words": "June to August",
+    }
     assert [line["kind"] for line in log_lines(tmp_path)] == ["ask"]
 
 
@@ -754,7 +761,8 @@ async def test_a_later_answer_replaces_the_earlier_one_which_the_reviewer_still_
         (
             {"sql": ON_TIME_SQL, "text": "12", "based_on": [{"question_id": "q9", "columns": []}]},
             E1,
-            "refused: question q9 was not answered in this run",
+            "refused: question q9 was not answered in this run; cite a question_id an ask "
+            "result returned (none in this run)",
         ),
         ({"sql": ON_TIME_SQL, "text": "12"}, None, "refused: the call carries no question"),
     ],

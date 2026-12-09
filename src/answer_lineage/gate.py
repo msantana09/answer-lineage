@@ -263,6 +263,19 @@ class QueryAnswer(BaseModel):
     receipt: Receipt
 
 
+class AskedReply(BaseModel):
+    """The asker's reply to an ask call, with the id `answer`'s `based_on` cites it by."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question_id: str
+    """The question's id, for `based_on`."""
+    option: int | None
+    """The picked option, counted from 1; None for an answer in the asker's own words."""
+    words: str
+    """The picked option's text, or the asker's own words."""
+
+
 class FinalAnswer(BaseModel):
     """The final query's rows, which the answer's numbers come from."""
 
@@ -484,8 +497,10 @@ class Gate:
         known = {asked.question_id for asked in answered}
         for citation in based_on:
             if citation.question_id not in known:
+                ids = ", ".join(asked.question_id for asked in answered) or "none in this run"
                 raise ToolError(
-                    f"refused: question {citation.question_id} was not answered in this run"
+                    f"refused: question {citation.question_id} was not answered in this run; "
+                    f"cite a question_id an ask result returned ({ids})"
                 )
         tree = self._checked(sql)
         read = {column.name.lower() for column in tree.find_all(exp.Column)}
@@ -758,16 +773,17 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
             list[str], Field(min_length=2, description="The readings they can pick from")
         ],
         ctx: Context,
-    ) -> Annotated[CallToolResult, Reply]:
+    ) -> Annotated[CallToolResult, AskedReply]:
         run_id = _run_id(ctx)
         question_id, reply = await gate.ask(question, tuple(options), _agent(), run_id)
         if reply.option is None:
             text = f"Question {question_id}: the asker answered in their own words: {reply.words}"
         else:
             text = f"Question {question_id}: the asker picked option {reply.option}: {reply.words}"
+        asked = AskedReply(question_id=question_id, option=reply.option, words=reply.words)
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
-            structured_content=reply.model_dump(mode="json"),
+            structured_content=asked.model_dump(mode="json"),
         )
 
     @server.tool(
@@ -814,8 +830,8 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
             list[Citation] | None,
             Field(
                 description=(
-                    "For each condition that rests on the asker's reply: the question's id and "
-                    "the columns the condition reads; null if none does"
+                    "For each condition that rests on the asker's reply: the question_id its ask "
+                    "result returned and the columns the condition reads; null if none does"
                 )
             ),
         ] = None,
