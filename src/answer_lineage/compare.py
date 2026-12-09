@@ -1,0 +1,555 @@
+"""Comparing a final query's assumptions with the certified measure it names and the asker's
+replies it cites.
+
+Each assumption gets one tag:
+
+- `certified`: it is the certified measure's stored calculation, term for term.
+- `you said`: the agent cites the asker's reply for the columns it rests on, and every value it
+  compares with (a date, a number, a code) is found in that reply.
+- `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
+- `agent's choice`: nothing certified or cited backs it.
+
+The measure is read from the query's select list in the forms a rate is written in: an average
+of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0 END)`, `AVG(IF(c, 1, 0))`, `AVG(CAST(c AS
+INT))`), or a count of rows meeting a condition over a count of rows (`SUM(CASE ...) / COUNT(*)`,
+`COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1 END) / COUNT(*)`), each possibly scaled by
+a number, cast or rounded. The condition counted is compared with the certified top, term by term;
+what the rate is taken over (the query's filters, and a counted denominator) with the certified
+bottom. A difference is flagged, except one the asker's reply backs, which the receipt marks as
+following the asker. A query whose rate code cannot read is flagged for the reviewer to check by
+hand.
+"""
+
+import calendar
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+from sqlglot import exp
+
+from answer_lineage.calls import DIALECT, Profile, Schema, check_statement, extract_calls
+from answer_lineage.glossary import Glossary, Measure
+
+Tag = Literal["certified", "you said", "you said, not confirmed", "agent's choice"]
+Part = Literal[
+    "rate: on top", "rate: underneath", "period", "filter", "grouping", "join", "counting"
+]
+
+
+class Citation(BaseModel):
+    """The agent's claim that the conditions on `columns` rest on the asker's reply to a
+    question."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question_id: str
+    columns: tuple[str, ...]
+
+
+class Answered(BaseModel):
+    """A question the asker answered in the run: the reply's text is the picked option's or their
+    own words."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question_id: str
+    question: str
+    reply: str
+
+
+class Assumption(BaseModel):
+    """One assumption of the final query, its tag, and what the reviewer should look at."""
+
+    model_config = ConfigDict(frozen=True)
+
+    part: Part
+    sql: str
+    columns: tuple[str, ...]
+    tag: Tag
+    question_id: str | None = None
+    """The cited question, for `you said` and `you said, not confirmed`."""
+    flags: tuple[str, ...] = ()
+    """Differences from the certified measure or the cited reply, for the reviewer to judge."""
+    notes: tuple[str, ...] = ()
+    """Differences from the certified measure that the asker's reply backs."""
+
+
+class Comparison(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    measure: str | None
+    """The certified measure the agent named; None when it named none."""
+    assumptions: tuple[Assumption, ...]
+    flags: tuple[str, ...]
+    """Flags about the query as a whole: a rate that code cannot read, a measure named but not
+    computed, a citation that matches no condition."""
+
+    @property
+    def flag_count(self) -> int:
+        return len(self.flags) + sum(len(assumption.flags) for assumption in self.assumptions)
+
+
+def compare(
+    sql: str,
+    schema: Schema,
+    profile: Profile,
+    glossary: Glossary,
+    measure_name: str | None,
+    citations: Sequence[Citation],
+    answered: Sequence[Answered],
+) -> Comparison:
+    """Read the final query's assumptions and tag and flag each; the query must pass the
+    statement check."""
+    tree = check_statement(sql, schema)
+    replies = {question.question_id: question.reply for question in answered}
+    measure = None
+    if measure_name is not None:
+        measure = next(m for m in glossary.measures if m.name.lower() == measure_name.lower())
+    reader = _Reader(replies, citations)
+    flags: list[str] = []
+    assumptions: list[Assumption] = []
+
+    rate = _find_rate(tree)
+    selects = _reading_chain(rate.select if rate else _outer_select(tree))
+    conditions = [term for select in selects for term in _where_terms(select)]
+    period_columns = (
+        {name.lower() for name in (measure.calculation.period, *measure.calculation.period_parts)}
+        if measure
+        else set()
+    )
+
+    if measure is None:
+        if rate is not None:
+            assumptions.append(reader.assumption("rate: on top", rate.top))
+            if rate.bottom is not None:
+                assumptions.append(reader.assumption("rate: underneath", rate.bottom))
+    elif rate is None:
+        flags.append(
+            f"The agent names {measure.name}, but code could not read a rate in the query's "
+            "select list; check by hand that it computes the stored calculation."
+        )
+    else:
+        assumptions += _measure_parts(measure, rate, reader)
+        tables = {table.name.lower() for select in selects for table in _tables(select)}
+        if _bare(measure.calculation.table) not in tables:
+            flags.append(
+                f"{measure.name} is certified over {measure.calculation.table}; the query reads "
+                f"{', '.join(sorted(tables)) or 'no table'}."
+            )
+
+    for term in conditions:
+        columns = _columns(term)
+        if columns and {column.lower() for column in columns} <= period_columns:
+            assumptions.append(reader.assumption("period", term))
+            continue
+        assumption = reader.assumption("filter", term)
+        if measure is not None and rate is not None:
+            difference = (
+                f"Narrows the flights counted underneath: {measure.name} is certified over "
+                f"{_bottom_words(measure)}."
+            )
+            assumption = _with_difference(assumption, difference)
+            dates = {_bare(column).lower() for column in profile.dates}
+            if any(column.lower() in dates for column in columns):
+                assumption = assumption.model_copy(
+                    update={
+                        "flags": (
+                            *assumption.flags,
+                            f"Takes the period on {', '.join(columns)}; {measure.name} takes it "
+                            f"on {measure.calculation.period}.",
+                        )
+                    }
+                )
+        assumptions.append(assumption)
+
+    for select in selects:
+        group = select.args.get("group")
+        if group is not None:
+            for expression in group.expressions:
+                assumptions.append(reader.assumption("grouping", expression))
+
+    for call in extract_calls(tree, schema, profile).calls:
+        if call.kind == "join":
+            assumptions.append(
+                Assumption(part="join", sql=call.sql, columns=call.columns, tag="agent's choice")
+            )
+        elif call.kind == "counting" and call.fanned_out:
+            assumptions.append(
+                Assumption(
+                    part="counting",
+                    sql=call.sql,
+                    columns=call.columns,
+                    tag="agent's choice",
+                    flags=("A join can repeat the rows this counts.",),
+                )
+            )
+
+    flags += reader.unused_citations()
+    return Comparison(
+        measure=measure.name if measure else None,
+        assumptions=tuple(assumptions),
+        flags=tuple(flags),
+    )
+
+
+# The rate
+
+
+@dataclass(frozen=True)
+class _Rate:
+    select: exp.Select
+    top: exp.Expr
+    bottom: exp.Expr | None
+    """The condition the denominator counts; None when it counts every row."""
+
+
+def _find_rate(tree: exp.Query) -> _Rate | None:
+    """The first rate in a select list, outermost select first."""
+    for select in tree.find_all(exp.Select):
+        for expression in select.expressions:
+            rate = _rate(_unwrap(expression))
+            if rate is not None:
+                top, bottom = rate
+                return _Rate(select=select, top=top, bottom=bottom)
+    return None
+
+
+def _unwrap(expression: exp.Expr) -> exp.Expr:
+    """Strip an alias, parentheses, a cast, a ROUND and a scaling by a number."""
+    while True:
+        if isinstance(expression, exp.Alias | exp.Paren | exp.Cast | exp.TryCast | exp.Round):
+            expression = expression.this
+        elif isinstance(expression, exp.Mul) and isinstance(expression.left, exp.Literal):
+            expression = expression.right
+        elif isinstance(expression, exp.Mul) and isinstance(expression.right, exp.Literal):
+            expression = expression.left
+        else:
+            return expression
+
+
+def _rate(expression: exp.Expr) -> tuple[exp.Expr, exp.Expr | None] | None:
+    if isinstance(expression, exp.Avg):
+        top = _indicator(_unwrap(expression.this))
+        return None if top is None else (top, None)
+    if isinstance(expression, exp.Div):
+        top = _counted(_unwrap(expression.left))
+        if top is None:
+            return None
+        denominator = _unwrap(expression.right)
+        if _counts_every_row(denominator):
+            return top, None
+        bottom = _counted(denominator)
+        return None if bottom is None else (top, bottom)
+    return None
+
+
+def _indicator(expression: exp.Expr) -> exp.Expr | None:
+    """The condition of a 1-when-true, 0-otherwise expression."""
+    if isinstance(expression, exp.Case) and len(expression.args.get("ifs") or []) == 1:
+        branch = expression.args["ifs"][0]
+        if _is_number(branch.args.get("true"), 1) and _is_number(expression.args.get("default"), 0):
+            return branch.this
+    if isinstance(expression, exp.If) and _is_number(expression.args.get("true"), 1):
+        if _is_number(expression.args.get("false"), 0):
+            return expression.this
+    if isinstance(expression, exp.Predicate | exp.Connector | exp.Not):
+        return expression
+    return None
+
+
+def _counted(expression: exp.Expr) -> exp.Expr | None:
+    """The condition a count of matching rows counts."""
+    if isinstance(expression, exp.Sum):
+        return _indicator(_unwrap(expression.this))
+    if isinstance(expression, exp.CountIf):
+        return expression.this
+    if isinstance(expression, exp.Count):
+        inner = _unwrap(expression.this)
+        if isinstance(inner, exp.Case) and len(inner.args.get("ifs") or []) == 1:
+            if inner.args.get("default") is None:
+                return inner.args["ifs"][0].this
+    return None
+
+
+def _counts_every_row(expression: exp.Expr) -> bool:
+    if isinstance(expression, exp.Count):
+        inner = expression.this
+        return isinstance(inner, exp.Star) or _is_number(inner, 1)
+    return isinstance(expression, exp.Sum) and _is_number(expression.this, 1)
+
+
+def _is_number(expression: exp.Expr | None, value: int) -> bool:
+    return (
+        isinstance(expression, exp.Literal)
+        and not expression.is_string
+        and float(expression.this) == value
+    )
+
+
+def _measure_parts(measure: Measure, rate: _Rate, reader: _Reader) -> list[Assumption]:
+    calculation = measure.calculation
+    certified_top = _terms(exp.condition(calculation.top, dialect=DIALECT))
+    top = reader.assumption("rate: on top", rate.top)
+    top = _against_certified(top, _terms(rate.top), certified_top, measure, "on top")
+    parts = [top]
+    if rate.bottom is not None or calculation.bottom is not None:
+        certified_bottom = (
+            _terms(exp.condition(calculation.bottom, dialect=DIALECT)) if calculation.bottom else []
+        )
+        written = rate.bottom if rate.bottom is not None else exp.Star()
+        bottom = reader.assumption("rate: underneath", written)
+        found = _terms(rate.bottom) if rate.bottom is not None else []
+        parts.append(_against_certified(bottom, found, certified_bottom, measure, "underneath"))
+    return parts
+
+
+def _against_certified(
+    assumption: Assumption,
+    found: Sequence[exp.Expr],
+    certified: Sequence[exp.Expr],
+    measure: Measure,
+    side: str,
+) -> Assumption:
+    """Tag a side of the rate certified when its terms are the certified ones, and otherwise
+    record each missing and extra term."""
+    found_keys = {_key(term): term for term in found}
+    certified_keys = {_key(term): term for term in certified}
+    differences = [
+        f"Leaves out {_text(term)}, which {measure.name} counts {side}."
+        for key, term in certified_keys.items()
+        if key not in found_keys
+    ] + [
+        f"Adds {_text(term)}, which {measure.name} does not count {side}."
+        for key, term in found_keys.items()
+        if key not in certified_keys
+    ]
+    if not differences:
+        return assumption.model_copy(update={"tag": "certified", "question_id": None, "flags": ()})
+    for difference in differences:
+        assumption = _with_difference(assumption, difference)
+    return assumption
+
+
+def _with_difference(assumption: Assumption, difference: str) -> Assumption:
+    """A difference from the certified measure: a note when the asker's reply backs it, else a
+    flag."""
+    if assumption.tag == "you said":
+        return assumption.model_copy(update={"notes": (*assumption.notes, difference)})
+    return assumption.model_copy(update={"flags": (*assumption.flags, difference)})
+
+
+def _bottom_words(measure: Measure) -> str:
+    bottom = measure.calculation.bottom
+    every = f"every row of {measure.calculation.table} in the period"
+    return every if bottom is None else f"the rows where {bottom}"
+
+
+# Reading conditions
+
+
+def _outer_select(tree: exp.Query) -> exp.Select:
+    select = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
+    if select is None:
+        raise ValueError("a checked query holds a SELECT")
+    return select
+
+
+def _reading_chain(select: exp.Select) -> list[exp.Select]:
+    """The select and, through its FROM, each subquery or CTE whose rows it reads: their filters
+    narrow the same rows."""
+    chain = [select]
+    ctes = {cte.alias_or_name.lower(): cte.this for cte in select.root().find_all(exp.CTE)}
+    source = select.args.get("from_") or select.args.get("from")
+    while source is not None:
+        inner = source.this
+        if isinstance(inner, exp.Subquery) and isinstance(inner.this, exp.Select):
+            nested = inner.this
+        elif isinstance(inner, exp.Table) and inner.name.lower() in ctes:
+            nested = ctes[inner.name.lower()]
+            if not isinstance(nested, exp.Select):
+                break
+        else:
+            break
+        chain.append(nested)
+        source = nested.args.get("from_") or nested.args.get("from")
+    return chain
+
+
+def _tables(select: exp.Select) -> list[exp.Table]:
+    source = select.args.get("from_") or select.args.get("from")
+    tables = [source.this] if source is not None and isinstance(source.this, exp.Table) else []
+    tables += [
+        join.this for join in select.args.get("joins") or [] if isinstance(join.this, exp.Table)
+    ]
+    return tables
+
+
+def _where_terms(select: exp.Select) -> list[exp.Expr]:
+    where = select.args.get("where")
+    return [] if where is None else _terms(where.this)
+
+
+def _terms(condition: exp.Expr) -> list[exp.Expr]:
+    """The top-level AND terms of a condition."""
+    if isinstance(condition, exp.Paren):
+        return _terms(condition.this)
+    if isinstance(condition, exp.And):
+        return _terms(condition.left) + _terms(condition.right)
+    return [condition]
+
+
+def _columns(expression: exp.Expr) -> tuple[str, ...]:
+    return tuple(sorted({column.name for column in expression.find_all(exp.Column)}))
+
+
+def _bare(name: str) -> str:
+    """A column or table name without its qualifier."""
+    return name.rsplit(".", 1)[-1]
+
+
+def _key(term: exp.Expr) -> str:
+    """A term's text with qualifiers dropped, names lowercased and a literal written first in an
+    equality moved second, so `0 = flights.Cancelled` and `cancelled = 0` compare equal."""
+    term = term.copy()
+    for column in term.find_all(exp.Column):
+        column.set("table", None)
+    if isinstance(term, exp.EQ | exp.NEQ) and isinstance(term.left, exp.Literal):
+        term = term.__class__(this=term.right, expression=term.left)
+    return term.sql(dialect=DIALECT, normalize=True, identify=False).lower()
+
+
+def _text(expression: exp.Expr) -> str:
+    return expression.sql(dialect=DIALECT)
+
+
+# Citations
+
+
+_YEARS = re.compile(r"\b(?:19|20)\d\d\b")
+_MONTH_NAMES = [name.lower() for name in calendar.month_name]
+_MONTH_FUNCTIONS = ("month", "months")
+
+
+class _Reader:
+    """Tags assumptions from the agent's citations and confirms them against the replies."""
+
+    def __init__(self, replies: Mapping[str, str], citations: Iterable[Citation]) -> None:
+        self.replies = replies
+        self.citations = list(citations)
+        self.used: set[int] = set()
+
+    def assumption(self, part: Part, expression: exp.Expr) -> Assumption:
+        columns = _columns(expression)
+        sql = _text(expression)
+        for index, citation in enumerate(self.citations):
+            cited = {_bare(column).lower() for column in citation.columns}
+            if not cited & {column.lower() for column in columns}:
+                continue
+            self.used.add(index)
+            reply = self.replies.get(citation.question_id)
+            if reply is not None and _confirmed(expression, reply):
+                return Assumption(
+                    part=part,
+                    sql=sql,
+                    columns=columns,
+                    tag="you said",
+                    question_id=citation.question_id,
+                )
+            reason = (
+                f"no answered question {citation.question_id} in this run"
+                if reply is None
+                else f"not every value it compares with is in the reply {reply!r}"
+            )
+            return Assumption(
+                part=part,
+                sql=sql,
+                columns=columns,
+                tag="you said, not confirmed",
+                question_id=citation.question_id,
+                flags=(f"The agent cites the asker for this, but {reason}.",),
+            )
+        return Assumption(part=part, sql=sql, columns=columns, tag="agent's choice")
+
+    def unused_citations(self) -> list[str]:
+        return [
+            f"The agent cites question {citation.question_id} for "
+            f"{', '.join(citation.columns)}, but no condition of the query rests on them."
+            for index, citation in enumerate(self.citations)
+            if index not in self.used
+        ]
+
+
+def _confirmed(expression: exp.Expr, reply: str) -> bool:
+    """Whether every value the condition compares with is found in the reply."""
+    words = reply.lower()
+    years = set(_YEARS.findall(reply))
+    months = [
+        node
+        for node in expression.find_all(exp.Func, exp.Column)
+        if isinstance(node, exp.Month)
+        or (isinstance(node, exp.Column) and node.name.lower() == "month")
+        or (isinstance(node, exp.Func) and node.sql_name().lower() in _MONTH_FUNCTIONS)
+    ]
+    month_values = {id(literal) for node in months for literal in _sibling_literals(node)}
+    literals = list(expression.find_all(exp.Literal))
+    if not literals:
+        return False
+    for literal in literals:
+        value = literal.this
+        if id(literal) in month_values and value.isdigit() and 1 <= int(value) <= 12:
+            if int(value) not in _months_named(words):
+                return False
+        elif literal.is_string and (date := _iso_date(value)) is not None:
+            if not _date_in(date, words, years):
+                return False
+        elif literal.is_string:
+            if value.lower() not in words:
+                return False
+        elif not re.search(rf"(?<![\d.]){re.escape(value)}(?![\d])", words):
+            return False
+    return True
+
+
+_MONTH = "|".join(name for name in _MONTH_NAMES if name)
+_MONTH_RANGE = re.compile(rf"\b({_MONTH})\s*(?:to|through|until|-|–)\s*({_MONTH})\b")
+
+
+def _months_named(words: str) -> set[int]:
+    """The months a lower-cased reply names, each month of a range like `june to august`
+    included."""
+    named = {number for number, name in enumerate(_MONTH_NAMES) if name and name in words}
+    for start, end in _MONTH_RANGE.findall(words):
+        first, last = _MONTH_NAMES.index(start), _MONTH_NAMES.index(end)
+        span = range(first, last + 1) if first <= last else [*range(first, 13), *range(1, last + 1)]
+        named.update(span)
+    return named
+
+
+def _sibling_literals(month: exp.Expr) -> list[exp.Literal]:
+    """The literals a month column or function is compared with: the other side of its
+    comparison, or the list of an IN or the bounds of a BETWEEN it stands in."""
+    parent = month.parent
+    if isinstance(parent, exp.In | exp.Between | exp.Binary):
+        return [node for node in parent.find_all(exp.Literal) if node.parent is not month]
+    return []
+
+
+def _iso_date(value: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", value)
+    return None if match is None else (int(match[1]), int(match[2]), int(match[3]))
+
+
+def _date_in(date: tuple[int, int, int], words: str, years: set[str]) -> bool:
+    """A date is in a reply written as itself, or as its month's name with its day, or with no
+    day when it is the month's first or last day; a reply that names years must name its year."""
+    year, month, day = date
+    if f"{year:04d}-{month:02d}-{day:02d}" in words:
+        return True
+    if years and str(year) not in years:
+        return False
+    if month not in _months_named(words):
+        return False
+    last = calendar.monthrange(year, month)[1]
+    return day in (1, last) or re.search(rf"\b{day}\b", words) is not None

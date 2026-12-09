@@ -1,0 +1,120 @@
+from pathlib import Path
+
+from answer_lineage.compare import Answered, Citation, Comparison, compare
+from answer_lineage.glossary import load_glossary
+from answer_lineage.ledger import load_ledger, load_schema
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = load_schema(ROOT / "schema" / "flights.json")
+PROFILE = load_ledger(ROOT / "ledger" / "flights.jsonl").profile()
+GLOSSARY = load_glossary(ROOT / "glossary" / "flights.json", SCHEMA)
+
+SUMMER = Answered(question_id="q1", question="Which months is summer?", reply="June to August")
+ON_TIME = "AVG(CASE WHEN ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0 THEN 1 ELSE 0 END)"
+IN_SUMMER = "FlightDate BETWEEN '2026-06-01' AND '2026-08-31'"
+
+
+def compared(
+    sql: str,
+    measure: str | None = "On-time rate",
+    citations: tuple[Citation, ...] = (Citation(question_id="q1", columns=("FlightDate",)),),
+    answered: tuple[Answered, ...] = (SUMMER,),
+) -> Comparison:
+    return compare(sql, SCHEMA, PROFILE, GLOSSARY, measure, citations, answered)
+
+
+def tags(comparison: Comparison) -> list[tuple[str, str]]:
+    return [(assumption.part, assumption.tag) for assumption in comparison.assumptions]
+
+
+def test_the_certified_rate_over_the_asker_s_months_has_no_flag() -> None:
+    comparison = compared(f"SELECT {ON_TIME} AS on_time FROM flights WHERE {IN_SUMMER}")
+
+    assert tags(comparison) == [("rate: on top", "certified"), ("period", "you said")]
+    assert comparison.flag_count == 0
+
+
+def test_a_count_over_all_rows_with_month_columns_reads_as_the_same_rate() -> None:
+    sql = (
+        "SELECT 100.0 * SUM(CASE WHEN Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 0 THEN 1 "
+        "ELSE 0 END) / COUNT(*) FROM flights WHERE Year = 2026 AND Month IN (6, 7, 8)"
+    )
+    comparison = compared(sql, citations=(Citation(question_id="q1", columns=("Month",)),))
+
+    assert tags(comparison) == [
+        ("rate: on top", "certified"),
+        ("period", "agent's choice"),
+        ("period", "you said"),
+    ]
+    assert comparison.flag_count == 0
+
+
+def test_counting_departure_delays_is_flagged_against_the_certified_rate() -> None:
+    sql = (
+        "SELECT AVG(CASE WHEN DepDel15 = 0 AND Cancelled = 0 AND Diverted = 0 THEN 1 ELSE 0 END) "
+        f"FROM flights WHERE {IN_SUMMER}"
+    )
+    top = compared(sql).assumptions[0]
+
+    assert (top.part, top.tag) == ("rate: on top", "agent's choice")
+    assert top.flags == (
+        "Leaves out ArrDel15 = 0, which On-time rate counts on top.",
+        "Adds DepDel15 = 0, which On-time rate does not count on top.",
+    )
+
+
+def test_leaving_cancelled_flights_out_from_underneath_is_flagged() -> None:
+    sql = (
+        "SELECT AVG(CASE WHEN ArrDel15 = 0 THEN 1 ELSE 0 END) FROM flights "
+        f"WHERE {IN_SUMMER} AND Cancelled = 0 AND Diverted = 0"
+    )
+    comparison = compared(sql)
+
+    assert tags(comparison) == [
+        ("rate: on top", "agent's choice"),
+        ("period", "you said"),
+        ("filter", "agent's choice"),
+        ("filter", "agent's choice"),
+    ]
+    assert comparison.assumptions[2].flags == (
+        "Narrows the flights counted underneath: On-time rate is certified over every row of "
+        "flights in the period.",
+    )
+
+
+def test_a_narrowing_the_asker_asked_for_is_noted_not_flagged() -> None:
+    brand = Answered(
+        question_id="q2", question="Which Delta?", reply="Delta (DL) and its regional partners"
+    )
+    sql = f"SELECT {ON_TIME} FROM flights WHERE {IN_SUMMER} AND Marketing_Airline_Network = 'DL'"
+    citations = (
+        Citation(question_id="q1", columns=("FlightDate",)),
+        Citation(question_id="q2", columns=("Marketing_Airline_Network",)),
+    )
+    brand_filter = compared(sql, citations=citations, answered=(SUMMER, brand)).assumptions[2]
+
+    assert (brand_filter.tag, brand_filter.flags) == ("you said", ())
+    assert brand_filter.notes == (
+        "Narrows the flights counted underneath: On-time rate is certified over every row of "
+        "flights in the period.",
+    )
+
+
+def test_a_cited_reply_that_does_not_hold_the_query_s_values_is_flagged() -> None:
+    sql = f"SELECT {ON_TIME} FROM flights WHERE FlightDate BETWEEN '2026-05-15' AND '2026-08-31'"
+    period = compared(sql).assumptions[1]
+
+    assert period.tag == "you said, not confirmed"
+    assert period.flags == (
+        "The agent cites the asker for this, but not every value it compares with is in the "
+        "reply 'June to August'.",
+    )
+
+
+def test_a_named_measure_code_cannot_read_is_flagged_for_a_check_by_hand() -> None:
+    sql = f"SELECT COUNT(*) FROM flights WHERE {IN_SUMMER}"
+
+    assert compared(sql).flags == (
+        "The agent names On-time rate, but code could not read a rate in the query's select "
+        "list; check by hand that it computes the stored calculation.",
+    )

@@ -15,15 +15,21 @@ def test_certified_measures_hold_their_signed_off_calculations() -> None:
     glossary = load_glossary(GLOSSARY_FILE, SCHEMA)
 
     calculations = {measure.name: measure.calculation for measure in glossary.measures}
+    parts = ("Year", "Quarter", "Month")
     assert calculations == {
         "On-time rate": Calculation(
             table="flights",
             top="ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0",
             bottom=None,
             period="FlightDate",
+            period_parts=parts,
         ),
         "Cancellation rate": Calculation(
-            table="flights", top="Cancelled = 1", bottom=None, period="FlightDate"
+            table="flights",
+            top="Cancelled = 1",
+            bottom=None,
+            period="FlightDate",
+            period_parts=parts,
         ),
     }
 

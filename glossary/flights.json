@@ -222,7 +222,7 @@
         "table": "flights",
         "top": "ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0",
         "bottom": null,
-        "period": "FlightDate"
+        "period": "FlightDate", "period_parts": ["Year", "Quarter", "Month"]
       },
       "sources": ["steward", "on_time_rule"]
     },
@@ -233,7 +233,7 @@
         "table": "flights",
         "top": "Cancelled = 1",
         "bottom": null,
-        "period": "FlightDate"
+        "period": "FlightDate", "period_parts": ["Year", "Quarter", "Month"]
       },
       "sources": ["on_time_rule"]
     }

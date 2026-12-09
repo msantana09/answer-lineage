@@ -50,10 +50,13 @@ class Calculation(BaseModel):
     """The SQL condition a row meets to be counted underneath; None counts every row."""
     period: str
     """The date column the question's period is taken on."""
+    period_parts: tuple[str, ...] = ()
+    """Columns that hold a part of the period's date (its year, quarter, month): a filter on them
+    picks the period as one on the date column would."""
 
     def columns(self) -> tuple[str, ...]:
-        """Each column the calculation names, written `table.column`, the period's last; raise
-        `ParseError` when a condition is not SQL."""
+        """Each column the calculation names, written `table.column`, the period and its parts
+        last; raise `ParseError` when a condition is not SQL."""
         named: list[str] = []
         for condition in (self.top, self.bottom):
             if condition is None:
@@ -63,7 +66,7 @@ class Calculation(BaseModel):
             except ParseError as error:
                 raise ParseError(f"{condition!r} is not a SQL condition") from error
             named.extend(column.name for column in parsed.find_all(exp.Column))
-        named.append(self.period)
+        named += [self.period, *self.period_parts]
         return tuple(f"{self.table}.{name}" for name in dict.fromkeys(named))
 
 
