@@ -60,8 +60,12 @@ reference row (a number rounded to the digits the answer shows, a share only wit
 the runs that declined. The report also shows each reference query with its result, where the two
 agents' final queries made different calls, and the failed runs, which are not scored.
 
-The report (`python -m answer_lineage.report <question file> <run directory>`) prints to
-standard output; save that as `runs/<UTC date>/report.md`.
+The report reads only the question file and the run directory's `runs.jsonl`, `failed.jsonl`,
+`receipts.jsonl` and `references.jsonl`, and prints Markdown to standard output:
+
+```sh
+uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > runs/<UTC date>/report.md
+```
 
 ## Layout
 
