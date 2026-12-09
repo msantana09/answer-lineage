@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Ask Claude one question with the gate's tools and nothing else, then print its answer and the
-# receipt of its last run_query call. When Claude asks you something, answer it with
-# scripts/reply.sh in a second terminal: the run waits for your reply.
+# Ask Claude one question with the gate's tools and nothing else, then print its final text and the
+# run id. When Claude asks you something, answer it with scripts/reply.sh in a second terminal: the
+# run waits for your reply. Read the run's asker and reviewer views with scripts/views.sh <run id>.
 #
 # Usage: scripts/ask.sh '<question>'
 #
@@ -57,15 +57,18 @@ if [[ $code != 401 ]]; then
 fi
 
 ANSWER_LINEAGE_RUN_ID="ask-$(date -u +%Y%m%dT%H%M%SZ)"
+# The question for gate.json's question header, every byte percent-encoded so any text fits in
+# a header: the gate checks the answer against it.
+ANSWER_LINEAGE_QUESTION=$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g')
 MAX_MCP_OUTPUT_TOKENS=1000000
-export ANSWER_LINEAGE_RUN_ID MAX_MCP_OUTPUT_TOKENS
+export ANSWER_LINEAGE_RUN_ID ANSWER_LINEAGE_QUESTION MAX_MCP_OUTPUT_TOKENS
 
 events=$(mktemp)
 trap 'rm -f "$events"' EXIT
 
 status=0
 claude -p "$1" --tools "" --strict-mcp-config --mcp-config "$root/gate.json" \
-  --allowedTools mcp__gate__search_glossary,mcp__gate__lookup,mcp__gate__ask,mcp__gate__run_query --no-chrome --setting-sources "" \
+  --allowedTools mcp__gate__search_glossary,mcp__gate__lookup,mcp__gate__ask,mcp__gate__run_query,mcp__gate__answer --no-chrome --setting-sources "" \
   --output-format stream-json --verbose >"$events" || status=$?
 
 # A failed run's stream can end mid-event, so it is printed as written, not parsed.
@@ -75,24 +78,7 @@ if ((status != 0)); then
   exit "$status"
 fi
 
-# The final result text, then the receipt of the last run_query call: the receipt of its answer
-# as indented JSON, since Claude Code passes the agent the structured answer, or the call's own
-# text when the gate refused or failed it. A tool result's content is a string or a list of
-# content blocks.
-jq -rs '
-  def text: if type == "string" then . else [.[]? | select(.type == "text") | .text] | join("\n") end;
-  def receipt: (try fromjson catch null) as $answer
-    | if ($answer | type) == "object" and ($answer.receipt | type) == "object"
-      then $answer.receipt else . end;
-  [.[] | select(.type == "assistant") | .message.content[]?
-    | select(.type == "tool_use" and .name == "mcp__gate__run_query") | .id] as $ids
-  | ([.[] | select(.type == "result") | .result] | last) as $result
-  | ([.[] | select(.type == "user") | .message.content[]?
-      | select(.type == "tool_result" and (.tool_use_id | IN($ids[])))] | last) as $receipt
-  | if $receipt == null then
-      "ask.sh: no run_query result in run \($run), so no receipt; final text: \($result // "none")\n"
-      | halt_error(1)
-    else
-      "\($result // "")\n", ($receipt.content | text | receipt)
-    end
-' --arg run "$ANSWER_LINEAGE_RUN_ID" "$events"
+# The final result text and the run id; the gate holds the run's answer and its two views.
+jq -rs '[.[] | select(.type == "result") | .result] | last // ""' "$events"
+echo
+echo "Run $ANSWER_LINEAGE_RUN_ID: read its views with scripts/views.sh $ANSWER_LINEAGE_RUN_ID"

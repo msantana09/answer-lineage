@@ -55,9 +55,12 @@ class Questions:
     def __init__(self) -> None:
         self._waiting: dict[str, _Waiting] = {}
 
-    async def ask(self, question: str, options: tuple[str, ...], agent: str, run_id: str) -> Reply:
-        """Wait for the asker's reply to `question`, for as long as it takes. A call cancelled
-        while waiting takes its question off the list."""
+    async def ask(
+        self, question: str, options: tuple[str, ...], agent: str, run_id: str
+    ) -> tuple[str, Reply]:
+        """Wait for the asker's reply to `question`, for as long as it takes; return the
+        question's id and the reply. A call cancelled while waiting takes its question off the
+        list."""
         asked = Question(
             id=uuid4().hex,
             run_id=run_id,
@@ -74,7 +77,7 @@ class Questions:
             del self._waiting[asked.id]
         if waiting.reply is None:
             raise RuntimeError("a question was answered without a reply")
-        return waiting.reply
+        return asked.id, waiting.reply
 
     def waiting(self) -> list[Question]:
         return [waiting.question for waiting in self._waiting.values()]
