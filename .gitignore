@@ -13,6 +13,15 @@ __pycache__/
 # Receipts hold the questions people asked; they stay out of the repository
 receipts/
 
+# A question run keeps only its report and marking sheet; its events, run list, stand-in log and
+# receipt copy stay local
+runs/*/*
+!runs/*/report.md
+!runs/*/marking-sheet.csv
+
+# Codex's own home for gate-only runs: its sign-in and session files
+.codex-home
+
 # Editor and tool state
 .artifacts/
 .claude/worktrees/

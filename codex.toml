@@ -1,0 +1,45 @@
+# Codex's settings for a run with the gate's tools. scripts/agents.sh writes this file, with the
+# gate's URL appended to its last table, as config.toml in Codex's own home for these runs, and
+# starts Codex with --strict-config: a key this Codex does not know stops the run rather than
+# leaving a tool on.
+
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+
+# No web search tool.
+web_search = "disabled"
+
+[features]
+# No shell, and so none of the command tools that run in one.
+shell_tool = false
+# No tool that opens an image file from disk.
+view_image = false
+# No tool that waits.
+sleep_tool = false
+# No tools that set or track a goal.
+goals = false
+
+# No tools that start or message other agents.
+[features.multi_agent_v2]
+disable_native_tools = true
+
+# No tool of Codex's own that stops to ask the user a question; the gate's ask tool goes to the
+# person who asked.
+[tools.experimental_request_user_input]
+enabled = false
+
+# No list of installed skills in the agent's instructions.
+[skills]
+include_instructions = false
+
+# The gate. Codex sends the token in ANSWER_LINEAGE_CODEX_TOKEN as a bearer token, the run id in
+# ANSWER_LINEAGE_RUN_ID in the header the gate stamps each receipt with, and the question in
+# ANSWER_LINEAGE_QUESTION in the header the gate checks the answer against. The gate's tools sit
+# in the model's own tool list, not inside the tool that runs code, so each result reaches the
+# model under that tool's output_token_limit.
+[mcp_servers.gate]
+bearer_token_env_var = "ANSWER_LINEAGE_CODEX_TOKEN"
+env_http_headers = { "x-answer-lineage-run" = "ANSWER_LINEAGE_RUN_ID", "x-answer-lineage-question" = "ANSWER_LINEAGE_QUESTION" }
+tool_timeout_sec = 100000
+omit_tools_from = ["code_mode", "deferred"]
+tools = { search_glossary = { output_token_limit = 1000000 }, lookup = { output_token_limit = 1000000 }, ask = { output_token_limit = 1000000 }, run_query = { output_token_limit = 1000000 }, answer = { output_token_limit = 1000000 } }

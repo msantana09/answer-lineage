@@ -41,8 +41,14 @@ Phase 1 is under construction; the first question has not yet run end to end aga
 warehouse. The gate, `python -m answer_lineage.gate`, serves `search_glossary`, `lookup`, `ask`,
 `run_query` and `answer` to agents holding its tokens, and appends every call, with the rows the
 agent saw, to a log outside the checkout. `scripts/ask.sh '<question>'` asks Claude a question
-through the gate; `scripts/reply.sh` answers the agent's questions; `scripts/views.sh <run id>`
-opens the run's two views.
+through the gate and `scripts/ask_codex.sh '<question>'` asks Codex; `scripts/reply.sh` answers
+the agent's questions; `scripts/views.sh <run id>` opens the run's two views.
+
+`scripts/run_questions.sh questions/flights.json` runs every question of the flights question
+file through Claude Code (Opus 5.5) and then Codex (GPT-6.2 Sol, high effort), each with the
+gate's five tools and nothing else, while `scripts/stand_in.sh` answers the agents' questions as
+the person who asked. Each run's events, its validity check and whether it answered go to
+`runs/<UTC date>/`.
 
 ## Layout
 
@@ -54,8 +60,10 @@ opens the run's two views.
 | `schema/` | The tables and columns the gate serves, per dataset |
 | `ledger/` | What is known about each column and code value, per dataset |
 | `glossary/` | The business terms and certified measures, per dataset |
-| `scripts/` | Asking a question, answering the agent's questions, opening a run's views |
-| `.env.template` | The settings the gate reads at start |
+| `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views |
+| `questions/` | The question files the runs take, each question with what its asker meant |
+| `gate.json`, `codex.toml` | How Claude Code and Codex reach the gate, with its tools only |
+| `.env.template` | The settings the gate and the launchers read |
 
 ## Development
 

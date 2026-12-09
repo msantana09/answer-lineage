@@ -19,7 +19,8 @@ claude() {
 def test_a_failed_claude_run_prints_its_events_and_exit_status(tmp_path: Path) -> None:
     checkout = tmp_path / "checkout"
     (checkout / "scripts").mkdir(parents=True)
-    shutil.copy(ROOT / "scripts" / "ask.sh", checkout / "scripts" / "ask.sh")
+    for script in ("ask.sh", "agents.sh"):
+        shutil.copy(ROOT / "scripts" / script, checkout / "scripts" / script)
     shutil.copy(ROOT / "gate.json", checkout / "gate.json")
     (checkout / ".env").write_text(
         "ANSWER_LINEAGE_GATE_HOST=127.0.0.1\nANSWER_LINEAGE_GATE_PORT=8471\n"

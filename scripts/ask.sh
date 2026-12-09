@@ -5,20 +5,7 @@
 #
 # Usage: scripts/ask.sh '<question>'
 #
-# Reads three settings, each from its one NAME= line: ANSWER_LINEAGE_GATE_HOST and
-# ANSWER_LINEAGE_GATE_PORT from .env, ANSWER_LINEAGE_CLAUDE_TOKEN from .env.secrets, both at the
-# checkout's root. Neither file is sourced. The token reaches Claude only through the environment,
-# which gate.json reads into the Authorization header.
-#
-# A run_query call sends nothing until its answer is ready: the query, up to 300 seconds on the
-# warehouse. Claude Code aborts an HTTP tool call after 60 seconds without a first byte and after
-# 5 minutes idle unless the server's entry sets `timeout`, which raises both; gate.json sets it to
-# Claude Code's own default tool limit, about 28 hours, so neither cuts a gate call short.
-#
-# An answer returns every row of the query. Claude Code holds back an MCP tool result over
-# MAX_MCP_OUTPUT_TOKENS (25,000 by default) and this run has no tool to read it another way, so
-# the limit is raised past any result that fits the model's context: the agent reads every row,
-# at the cost of that context.
+# The settings it reads, and how Claude is held to the gate's tools: agents.sh.
 set -euo pipefail
 
 if [[ $# -ne 1 || -z $1 ]]; then
@@ -26,50 +13,18 @@ if [[ $# -ne 1 || -z $1 ]]; then
   exit 2
 fi
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/agents.sh
+source "$(dirname "${BASH_SOURCE[0]}")/agents.sh"
 
-# Prints the value of the one NAME= line in a file; exits 1 unless there is exactly one and it is
-# not empty.
-setting() {
-  local file=$1 name=$2 lines
-  if [[ ! -f $file ]]; then
-    echo "ask.sh: $file is missing" >&2
-    exit 1
-  fi
-  lines=$(grep -E "^${name}=" "$file" || true)
-  if [[ -z $lines || $lines == *$'\n'* || -z ${lines#*=} ]]; then
-    echo "ask.sh: $file needs exactly one $name= line with a value" >&2
-    exit 1
-  fi
-  printf '%s' "${lines#*=}"
-}
-
-ANSWER_LINEAGE_GATE_HOST=$(setting "$root/.env" ANSWER_LINEAGE_GATE_HOST)
-ANSWER_LINEAGE_GATE_PORT=$(setting "$root/.env" ANSWER_LINEAGE_GATE_PORT)
-ANSWER_LINEAGE_CLAUDE_TOKEN=$(setting "$root/.env.secrets" ANSWER_LINEAGE_CLAUDE_TOKEN)
-export ANSWER_LINEAGE_GATE_HOST ANSWER_LINEAGE_GATE_PORT ANSWER_LINEAGE_CLAUDE_TOKEN
-
-url="http://$ANSWER_LINEAGE_GATE_HOST:$ANSWER_LINEAGE_GATE_PORT/mcp"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)
-if [[ $code != 401 ]]; then
-  echo "ask.sh: the gate does not answer at $url (HTTP ${code:-none}, expected 401 without a token)" >&2
-  exit 1
-fi
-
-ANSWER_LINEAGE_RUN_ID="ask-$(date -u +%Y%m%dT%H%M%SZ)"
-# The question for gate.json's question header, every byte percent-encoded so any text fits in
-# a header: the gate checks the answer against it.
-ANSWER_LINEAGE_QUESTION=$(printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g')
-MAX_MCP_OUTPUT_TOKENS=1000000
-export ANSWER_LINEAGE_RUN_ID ANSWER_LINEAGE_QUESTION MAX_MCP_OUTPUT_TOKENS
+gate_up
+claude_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CLAUDE_TOKEN)
+run_id="ask-$(date -u +%Y%m%dT%H%M%SZ)"
 
 events=$(mktemp)
 trap 'rm -f "$events"' EXIT
 
 status=0
-claude -p "$1" --tools "" --strict-mcp-config --mcp-config "$root/gate.json" \
-  --allowedTools mcp__gate__search_glossary,mcp__gate__lookup,mcp__gate__ask,mcp__gate__run_query,mcp__gate__answer --no-chrome --setting-sources "" \
-  --output-format stream-json --verbose >"$events" || status=$?
+run_claude "$1" "$run_id" "$events" || status=$?
 
 # A failed run's stream can end mid-event, so it is printed as written, not parsed.
 if ((status != 0)); then
@@ -81,4 +36,4 @@ fi
 # The final result text and the run id; the gate holds the run's answer and its two views.
 jq -rs '[.[] | select(.type == "result") | .result] | last // ""' "$events"
 echo
-echo "Run $ANSWER_LINEAGE_RUN_ID: read its views with scripts/views.sh $ANSWER_LINEAGE_RUN_ID"
+echo "Run $run_id: read its views with scripts/views.sh $run_id"
