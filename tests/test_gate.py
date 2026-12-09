@@ -14,10 +14,8 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, TextContent
 
-from answer_lineage.calls import check_statement, executed_sql
 from answer_lineage.gate import (
     RUN_HEADER,
-    WHAT_IF_COLUMN,
     DatabricksEngine,
     Gate,
     Result,
@@ -136,7 +134,7 @@ def log_lines(receipts_dir: Path) -> list[dict[str, Any]]:
 
 
 @pytest.mark.anyio
-async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(tmp_path: Path):
+async def test_a_query_answers_with_its_receipt(tmp_path: Path):
     engine = RecordingEngine()
     async with serving(engine, tmp_path) as url, agent(url, CLAUDE, run_id="run-7") as client:
         result = await client.call_tool("run_query", {"sql": BY_YEAR, "question": "by year"})
@@ -144,38 +142,21 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     answer = structured(result)
     receipt = answer["receipt"]
     # The wire names are the contract: a renamed receipt field fails here.
-    assert "executedSql" not in receipt and "whatIfs" not in receipt
+    assert "executedSql" not in receipt
     assert set(answer) == {"answer", "row_count", "receipt"}
     assert set(receipt) == {
         *("question", "sql", "executed_sql", "entries", "not_extracted", "raw_rows"),
-        *("what_ifs", "unbacked"),
+        "unbacked",
     }
     assert {key for entry in receipt["entries"] for key in entry} == {
         *("kind", "sql", "columns", "backing", "missing", "join_type", "fanned_out", "backed"),
     }
-    assert {key for what_if in receipt["what_ifs"] for key in what_if} == {
-        *("written_by", "calls", "swapped_in", "columns", "sql", "status", "result"),
-        "row_count",
-    }
-    executed, what_if_sql = engine.statements
+    (executed,) = engine.statements
     assert executed == receipt["executed_sql"]
     assert "FROM workspace.maude.mdrfoi" in executed and executed != BY_YEAR
-    assert WHAT_IF_COLUMN in what_if_sql
-    check_statement(what_if_sql, SCHEMA)
-    (what_if,) = receipt["what_ifs"]
-    assert what_if["written_by"] == "the gate"
-    assert what_if["calls"] == ["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"]
-    assert what_if["swapped_in"] == "the calls"
-    assert "query" not in what_if
-    assert executed_sql(check_statement(what_if["sql"], SCHEMA), SCHEMA) == what_if_sql
-    assert what_if["status"] == "answered" and what_if["row_count"] == 1
-    columns = {date["column"]: date["format"] for date in what_if["columns"]}
-    assert columns["mdrfoi.DATE_RECEIVED"] == "MM/dd/yyyy"
-    assert columns["mdrfoi.DATE_FACILITY_AWARE"] == "yyyy/MM/dd HH:mm:ss.SSS"
     assert answer["row_count"] == 1
     assert only_enveloped(answer["answer"], DATASET_VALUE)
     assert only_enveloped(text(result), DATASET_VALUE)
-    assert "written by the gate" in text(result)
 
     (line,) = log_lines(tmp_path)
     assert (line["agent"], line["run_id"], line["row_count"]) == ("claude", "run-7", 1)
@@ -184,230 +165,23 @@ async def test_a_query_answers_with_its_receipt_and_a_what_if_for_its_date_call(
     assert line["answer"] == answer["answer"]
     assert set(line) == {"kind", "agent", "run_id", "at", "row_count", "answer", "receipt"}
     assert set(line["receipt"]) == set(receipt)
-    assert "result" not in line["receipt"]["what_ifs"][0]
     assert line["receipt"]["question"] == "by year"
     # The rows as the agent saw them: a dataset value only ever inside the envelope.
     assert only_enveloped(json.dumps(line, ensure_ascii=False), DATASET_VALUE)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("sql", "what_ifs", "written"),
-    [
-        # A filter and a grouping on one column: each is swapped alone.
-        (
-            "SELECT substr(DATE_RECEIVED, 7, 4) AS y, count(*) AS n FROM mdrfoi "
-            "WHERE DATE_RECEIVED LIKE '01/%' GROUP BY 1",
-            [
-                (["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "the calls"),
-                (["mdrfoi.DATE_RECEIVED LIKE '01/%'"], "the calls"),
-            ],
-            "SELECT SUBSTRING(DATE_RECEIVED, 7, 4) AS y, COUNT(*) AS n FROM "
-            "workspace.maude.mdrfoi WHERE mdrfoi.DATE_REPORT LIKE '01/%' GROUP BY 1",
-        ),
-        # An aggregate's argument is swapped apart from the grouping.
-        (
-            "SELECT substr(DATE_RECEIVED, 7, 4) AS y, count(DISTINCT DATE_RECEIVED) AS days "
-            "FROM mdrfoi GROUP BY 1",
-            [
-                (["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "the calls"),
-                (["COUNT(DISTINCT mdrfoi.DATE_RECEIVED)"], "the calls"),
-            ],
-            "SELECT SUBSTRING(mdrfoi.DATE_REPORT, 7, 4) AS y, "
-            "COUNT(DISTINCT DATE_RECEIVED) AS days",
-        ),
-        (
-            "SELECT count(*) AS n FROM mdrfoi "
-            "WHERE DATE_RECEIVED = (SELECT max(DATE_RECEIVED) FROM mdrfoi)",
-            [
-                (["MAX(mdrfoi.DATE_RECEIVED)"], "the calls"),
-                (
-                    ["mdrfoi.DATE_RECEIVED = (SELECT MAX(mdrfoi.DATE_RECEIVED) FROM mdrfoi)"],
-                    "the calls",
-                ),
-            ],
-            "WHERE DATE_RECEIVED = (SELECT MAX(mdrfoi.DATE_REPORT) FROM workspace.maude.mdrfoi)",
-        ),
-        # A grouped column moves with the select list that shows it, under its own name.
-        (
-            "SELECT DATE_RECEIVED, count(*) AS n FROM mdrfoi GROUP BY DATE_RECEIVED "
-            "ORDER BY DATE_RECEIVED",
-            [(["mdrfoi.DATE_RECEIVED"], "the calls")],
-            "SELECT mdrfoi.DATE_REPORT AS DATE_RECEIVED, COUNT(*) AS n FROM "
-            "workspace.maude.mdrfoi GROUP BY mdrfoi.DATE_REPORT ORDER BY mdrfoi.DATE_REPORT",
-        ),
-        (
-            "SELECT upper(DATE_RECEIVED) AS u, count(*) AS n FROM mdrfoi GROUP BY DATE_RECEIVED",
-            [(["UPPER(mdrfoi.DATE_RECEIVED)", "mdrfoi.DATE_RECEIVED"], "the calls")],
-            "SELECT UPPER(mdrfoi.DATE_REPORT) AS u, COUNT(*) AS n FROM workspace.maude.mdrfoi "
-            "GROUP BY mdrfoi.DATE_REPORT",
-        ),
-        # A column written with its schema keeps it: the table is not replaced.
-        (
-            "SELECT substr(maude.mdrfoi.DATE_RECEIVED, 7, 4) AS y, count(*) AS n "
-            "FROM maude.mdrfoi GROUP BY 1",
-            [(["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "the calls")],
-            "SELECT SUBSTRING(maude.mdrfoi.DATE_REPORT, 7, 4) AS y, COUNT(*) AS n FROM "
-            "workspace.maude.mdrfoi GROUP BY 1",
-        ),
-        # A subquery's reference to a grouped column moves with the grouping.
-        (
-            "SELECT m.DATE_RECEIVED, (SELECT count(*) FROM device d "
-            "WHERE d.DATE_RECEIVED = m.DATE_RECEIVED) AS c FROM mdrfoi m GROUP BY m.DATE_RECEIVED",
-            [
-                (
-                    ["device.DATE_RECEIVED = mdrfoi.DATE_RECEIVED", "mdrfoi.DATE_RECEIVED"],
-                    "the calls",
-                )
-            ],
-            "SELECT m.DATE_REPORT AS DATE_RECEIVED, (SELECT COUNT(*) FROM workspace.maude.device "
-            "AS d WHERE d.DATE_RECEIVED = m.DATE_REPORT) AS c FROM workspace.maude.mdrfoi AS m "
-            "GROUP BY m.DATE_REPORT",
-        ),
-        # A CTE renamed in a branch takes a name no CTE of the query has.
-        (
-            "WITH x AS (SELECT DATE_RECEIVED AS d FROM mdrfoi), "
-            "x_what_if_1 AS (SELECT DATE_REPORT AS d FROM mdrfoi) "
-            "SELECT substr(a.d, 7, 4) AS y FROM x a JOIN x_what_if_1 b ON a.d = b.d",
-            [
-                (["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "every use"),
-                (["a.d = b.d"], "every use"),
-            ],
-            "FROM x_what_if_1_ AS a JOIN x_what_if_1_what_if_1 AS b",
-        ),
-        # Read through a CTE: every use is swapped, under the table's name alone.
-        (
-            "WITH x AS (SELECT maude.mdrfoi.DATE_RECEIVED AS d FROM maude.mdrfoi) "
-            "SELECT substr(d, 7, 4) AS y FROM x",
-            [(["SUBSTRING(mdrfoi.DATE_RECEIVED, 7, 4)"], "every use")],
-            "(SELECT mdrfoi.DATE_RECEIVED AS d FROM (SELECT * EXCEPT (DATE_RECEIVED), "
-            "DATE_REPORT AS DATE_RECEIVED FROM workspace.maude.mdrfoi) AS mdrfoi)",
-        ),
-    ],
-)
-async def test_each_date_call_has_a_what_if_unless_sql_ties_calls_together(
-    tmp_path: Path, sql: str, what_ifs: list[tuple[list[str], str]], written: str
-):
-    engine = RecordingEngine()
-    async with serving(engine, tmp_path) as url, agent(url, CLAUDE) as client:
-        result = await client.call_tool("run_query", {"sql": sql, "question": "q"})
-
-    received = structured(result)["receipt"]["what_ifs"]
-    assert [what_if["calls"] for what_if in received] == [calls for calls, _ in what_ifs]
-    assert len(engine.statements) == 1 + len(received)
-    for what_if in received:
-        check_statement(what_if["sql"], SCHEMA)
-    branches = [branch for what_if in received for branch in what_if["sql"].split(" UNION ALL ")]
-    report_branches = [branch for branch in branches if "'mdrfoi.DATE_REPORT in place" in branch]
-    assert any(written in branch for branch in report_branches)
-    # A derived table has only its alias to qualify a column by.
-    if "EXCEPT" in written:
-        assert "maude.mdrfoi.DATE" not in " ".join(branches)
-    assert [what_if["swapped_in"] for what_if in received] == [swap for _, swap in what_ifs]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("sql", "parses"),
-    [
-        # Swapped where it stands.
-        ("SELECT MIN(to_date(DATE_RECEIVED, 'MM/dd/yyyy')) AS f FROM mdrfoi", 1),
-        # Swapped in every use, read through a CTE.
-        (
-            "WITH x AS (SELECT DATE_RECEIVED AS d FROM mdrfoi) "
-            "SELECT MIN(to_timestamp((d), 'MM/dd/yyyy')) AS f FROM x",
-            1,
-        ),
-        # Swapped in every use for the outer call: the CTE's parse reads the swapped-in values.
-        (
-            "WITH x AS (SELECT to_date(DATE_RECEIVED, 'MM/dd/yyyy') AS d FROM mdrfoi) "
-            "SELECT MIN(d) AS f FROM x",
-            1,
-        ),
-        # Every parse of the column moves with it, a parse in another call's fragment too.
-        (
-            "WITH x AS (SELECT DATE_RECEIVED AS d, DATE_REPORT AS r FROM mdrfoi) "
-            "SELECT MIN(to_date(d, 'MM/dd/yyyy')) AS f, "
-            "MAX(datediff(to_date(r, 'MM/dd/yyyy'), to_date(d, 'MM/dd/yyyy'))) AS g FROM x",
-            2,
-        ),
-        # A parse of a lateral alias of the column.
-        ("SELECT DATE_RECEIVED AS d, to_date(d, 'MM/dd/yyyy') AS day FROM mdrfoi", 1),
-        # Two parses of one lateral alias read one reference, so they move together.
-        (
-            "SELECT DATE_RECEIVED AS d, to_date(d, 'MM/dd/yyyy') AS day, "
-            "year(to_date(d, 'MM/dd/yyyy')) AS y FROM mdrfoi",
-            2,
-        ),
-        # An ORDER BY term tied to the grouping moves with it.
-        (
-            "SELECT to_date(DATE_RECEIVED, 'MM/dd/yyyy') AS d, COUNT(*) AS n FROM mdrfoi "
-            "GROUP BY to_date(DATE_RECEIVED, 'MM/dd/yyyy') "
-            "ORDER BY to_date(DATE_RECEIVED, 'MM/dd/yyyy')",
-            3,
-        ),
-        # A format other than the column's recorded one is the agent's own, and stays.
-        ("SELECT MIN(to_date(DATE_RECEIVED, 'dd.MM.yyyy')) AS f FROM mdrfoi", 0),
-    ],
-)
-async def test_a_what_if_parses_a_swapped_in_date_column_with_its_own_recorded_format(
-    tmp_path: Path, sql: str, parses: int
-):
-    engine = RecordingEngine()
-    async with serving(engine, tmp_path) as url, agent(url, CLAUDE) as client:
-        result = await client.call_tool("run_query", {"sql": sql, "question": "q"})
-
-    facility = "mdrfoi.DATE_FACILITY_AWARE in place of mdrfoi.DATE_RECEIVED"
-    swapped = []
-    for what_if in structured(result)["receipt"]["what_ifs"]:
-        assert what_if["status"] == "answered", what_if["result"]
-        check_statement(what_if["sql"], SCHEMA)
-        branches = what_if["sql"].split(" UNION ALL ")
-        assert "HH:mm" not in branches[0]
-        swapped += [branch for branch in branches if f"'{facility}'" in branch]
-    assert swapped
-    for branch in swapped:
-        assert branch.count("'yyyy/MM/dd HH:mm:ss.SSS'") == parses, branch
-
-
-@pytest.mark.anyio
-async def test_a_what_if_whose_label_column_repeats_an_output_name_is_failed(tmp_path: Path):
-    class WarehouseNames(RecordingEngine):
-        """Names a what-if's columns as the warehouse would: its label, then the query's."""
+async def test_a_long_query_leaves_the_gate_free_for_other_requests(tmp_path: Path):
+    class SlowEngine(RecordingEngine):
+        """Holds the thread that runs a statement for a second, as a long warehouse run does."""
 
         def run(self, sql: str) -> Result:
-            self.statements.append(sql)
-            if sql.startswith(f"SELECT 'as written' AS {WHAT_IF_COLUMN}"):
-                columns = (WHAT_IF_COLUMN, WHAT_IF_COLUMN, "n")
-                return Result(columns=columns, rows=(("as written", "2020", 5),))
-            return Result(columns=(WHAT_IF_COLUMN, "n"), rows=(("2020", 5),))
+            time.sleep(1)
+            return super().run(sql)
 
-    sql = (
-        f"SELECT substr(DATE_RECEIVED, 7, 4) AS {WHAT_IF_COLUMN}, count(*) AS n "
-        "FROM mdrfoi GROUP BY 1"
-    )
-    engine = WarehouseNames()
-    async with serving(engine, tmp_path) as url, agent(url, CLAUDE) as client:
-        result = await client.call_tool("run_query", {"sql": sql, "question": "q"})
-
-    answer = structured(result)
-    assert answer["row_count"] == 1
-    (what_if,) = answer["receipt"]["what_ifs"]
-    assert what_if["status"] == "failed" and what_if["row_count"] is None
-    assert f"more than one column named {WHAT_IF_COLUMN}" in what_if["result"]
-
-
-@pytest.mark.anyio
-async def test_a_long_query_leaves_the_gate_free_for_other_requests(tmp_path: Path):
-    dates = [
-        column for column in SCHEMA.tables["mdrfoi"] if f"mdrfoi.{column}" in LEDGER.profile().dates
-    ]
-    # Wide enough that writing and checking its what-if takes the gate a second or more.
-    keys = "".join(f"MDR_REPORT_KEY AS k{index}, " for index in range(60))
-    sql = f"SELECT {keys}coalesce({', '.join(dates)}) AS any_date FROM mdrfoi"
     gaps: list[float] = []
     elapsed = 0.0
-    async with serving(RecordingEngine(), tmp_path) as url, agent(url, CLAUDE) as client:
+    async with serving(SlowEngine(), tmp_path) as url, agent(url, CLAUDE) as client:
 
         async def beat() -> None:
             while True:
@@ -418,27 +192,12 @@ async def test_a_long_query_leaves_the_gate_free_for_other_requests(tmp_path: Pa
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(beat)
             start = time.perf_counter()
-            structured(await client.call_tool("run_query", {"sql": sql, "question": "q"}))
+            structured(await client.call_tool("run_query", {"sql": BY_YEAR, "question": "q"}))
             elapsed = time.perf_counter() - start
             tasks.cancel_scope.cancel()
 
     assert elapsed > 0.5
     assert max(gaps) < elapsed / 4
-
-
-@pytest.mark.anyio
-async def test_a_failed_what_if_is_on_the_receipt_and_the_answer_still_returns(tmp_path: Path):
-    engine = RecordingEngine(fails=lambda sql: WHAT_IF_COLUMN in sql)
-    async with serving(engine, tmp_path) as url, agent(url, CODEX) as client:
-        result = await client.call_tool("run_query", {"sql": BY_YEAR, "question": "by year"})
-
-    answer = structured(result)
-    (what_if,) = answer["receipt"]["what_ifs"]
-    assert what_if["status"] == "failed" and what_if["row_count"] is None
-    assert only_enveloped(what_if["result"], DATASET_VALUE)
-    assert answer["row_count"] == 1
-    (line,) = log_lines(tmp_path)
-    assert (line["agent"], line["run_id"]) == ("codex", "run-1")
 
 
 @pytest.mark.anyio

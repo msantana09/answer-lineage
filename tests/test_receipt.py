@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from answer_lineage.calls import check_statement, extract_calls
+from answer_lineage.calls import check_statement
 from answer_lineage.ledger import load_ledger, load_schema
 from answer_lineage.receipt import (
     NOT_RUN,
@@ -27,9 +27,7 @@ LEDGER = load_ledger(ROOT / "ledger" / "maude.jsonl")
 
 
 def receipt(sql: str) -> Receipt:
-    tree = check_statement(sql, SCHEMA)
-    extraction = extract_calls(tree, SCHEMA, LEDGER.profile())
-    return build_receipt(None, sql, tree, SCHEMA, LEDGER, extraction)
+    return build_receipt(None, sql, check_statement(sql, SCHEMA), SCHEMA, LEDGER)
 
 
 def entry(receipt: Receipt, kind: str) -> Entry:

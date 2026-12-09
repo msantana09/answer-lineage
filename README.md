@@ -20,8 +20,7 @@ each filter, join, date choice and counting choice the query made, and what back
 - **Calls** are pulled from the parsed query, never from its text and never by a model.
 - **The ledger** records what is known about each column and code value, and how it is known. A
   call is backed when the ledger covers it.
-- **The receipt** lists the calls, their backing, and for date choices what the answer would have
-  been with the other date columns.
+- **The receipt** lists the calls and their backing.
 
 ## The first dataset
 
@@ -40,8 +39,7 @@ profile of every column, the ledger's first entries. Receipts are built from tho
 the ledger rows that back it, or nothing on record, printed offline by
 `python -m answer_lineage.receipt <file.sql>`. The gate, `python -m answer_lineage.gate`, serves
 `search_glossary`, `lookup`, `ask` and `run_query` over MCP to agents holding its tokens: it runs each checked query on the
-warehouse, adds to the receipt what each date call's answer would be with the table's other date
-columns, and appends every lookup and glossary search, and every query with its rows and receipt, to
+warehouse, and appends every lookup and glossary search, and every query with its rows and receipt, to
 a log outside the checkout. It has not yet run against a
 live warehouse.
 

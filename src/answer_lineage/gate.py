@@ -20,7 +20,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +39,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
-from sqlglot import exp, parse_one
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -48,26 +47,12 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from answer_lineage.asking import Questions, Reply, ReplyRefused
-from answer_lineage.calls import (
-    DATE_PARSES,
-    DIALECT,
-    ColumnRead,
-    DateSwap,
-    Refused,
-    Schema,
-    check_statement,
-    executed_sql,
-    executed_tree,
-    extract_calls,
-    parsing_call,
-)
+from answer_lineage.calls import Refused, Schema, check_statement, executed_sql
 from answer_lineage.glossary import Entry, Glossary, load_glossary, search
 from answer_lineage.ledger import Ledger, Row, load_ledger, load_schema
 from answer_lineage.receipt import (
     NOTHING_ON_RECORD,
-    DateColumn,
     Receipt,
-    WhatIf,
     build_receipt,
     envelope,
     render_text,
@@ -78,7 +63,6 @@ _REPO = Path(__file__).resolve().parents[2]
 STATEMENT_TIMEOUT_SECONDS = 300
 RUN_HEADER = "x-answer-lineage-run"
 RECEIPT_LOG = "receipts.jsonl"
-WHAT_IF_COLUMN = "what_if_date_column"
 AGENTS = ("claude", "codex")
 
 
@@ -348,195 +332,6 @@ def _ledger_rows(rows: Iterable[Row]) -> str:
     return envelope(dumped) if dumped else NOTHING_ON_RECORD
 
 
-# Date what-ifs
-
-AS_WRITTEN = "as written"
-
-
-def what_if_sql(
-    tree: exp.Query,
-    schema: Schema,
-    date_swap: DateSwap,
-    swaps: Sequence[tuple[str, str]],
-    formats: Mapping[str, str],
-) -> str:
-    """One query computing a checked query's answer as written and with each swap made.
-
-    A swap `(column, other)` names two date columns of one table, as `table.COLUMN`; `column` is
-    one of the date columns `date_swap` rests on. The query is a UNION ALL of the agent's query
-    and one copy of it per swap, each branch's rows labelled in `what_if_date_column`:
-    `as written`, then `<other> in place of <column>`.
-
-    When `date_swap` has its references (`DateSwap.reads`), a swap's branch reads `other` at each
-    of them that reads `column`, and nowhere else: the calls' own fragments, and the places a
-    grouping SELECT requires to agree with them. A reference that is a whole output keeps its
-    output name. The agent's branch is the agent's query.
-
-    Otherwise, in every branch, each reference to a table a swap touches reads a subquery over
-    it, `SELECT * EXCEPT (column), <read> AS column`, under the name the query reads it by,
-    where `<read>` is `other` in that swap's branch and the column itself everywhere else. So
-    every use of the column in the query, stars included, reads `other` in its branch, and the
-    columns come in the same order in every branch, as UNION ALL pairs them by position. A
-    column written with the table's schema or catalog is then qualified by the table's name
-    alone, the only name the subquery has.
-
-    A copy's CTEs are renamed, to names no other CTE has, since the generated SQL holds every
-    branch's CTEs in one WITH.
-
-    `formats` holds the format the ledger records for each date column, as `table.COLUMN`. A
-    to_date or to_timestamp of the swap's column (`DateSwap.parses`) whose format is the one
-    recorded for that column parses with the format recorded for the other column in its branch,
-    when the ledger records one. Any other expression written for one column's format, such as
-    `substr(DATE_RECEIVED, 7, 4)` on `MM/dd/yyyy` dates, or a parse with a format of the agent's
-    own, reads the other column's values in their own format, which may differ; the receipt lists
-    each column with its format, so a reader can see the mismatch.
-    """
-    branches: list[tuple[str, tuple[str, str] | None]] = [(AS_WRITTEN, None)]
-    branches += [(f"{other} in place of {column}", (column, other)) for column, other in swaps]
-    taken = {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
-    selects: list[exp.Select] = []
-    for index, (label, swap) in enumerate(branches):
-        branch = executed_tree(tree, schema)
-        if index:
-            _rename_ctes(branch, f"_what_if_{index}", taken)
-        parses = list(branch.find_all(*DATE_PARSES))
-        swapped: list[exp.Column] = []
-        if date_swap.reads is None:
-            _swap_everywhere(branch, date_swap.columns, swap)
-        elif swap is not None:
-            swapped = _swap_in_place(branch, date_swap.reads, swap)
-        if swap is not None:
-            # A parse the swap reaches: one in the calls (or, swapped in every use, anywhere in
-            # the query), or one whose whole argument was swapped where it stands, as in an
-            # ORDER BY term the calls are tied to.
-            calls = [
-                parses[parse.position] for parse in date_swap.parses if parse.column == swap[0]
-            ]
-            calls += [call for column in swapped if (call := parsing_call(column)) is not None]
-            _swap_formats(calls, swap, formats)
-        source = exp.Subquery(this=branch, alias=exp.TableAlias(this=exp.to_identifier("what_if")))
-        labelled = exp.alias_(exp.Literal.string(label), WHAT_IF_COLUMN)
-        selects.append(exp.select(labelled, exp.Star()).from_(source))
-    query: exp.Query = selects[0]
-    for select in selects[1:]:
-        query = exp.Union(this=query, expression=select, distinct=False)
-    return query.sql(dialect=DIALECT, comments=False)
-
-
-def _swap_formats(
-    calls: Sequence[exp.TsOrDsToDate | exp.StrToTime],
-    swap: tuple[str, str],
-    formats: Mapping[str, str],
-) -> None:
-    """Make each of `calls` written with the swap's column's recorded format parse with the other
-    column's recorded format instead; nothing when the ledger records either none."""
-    column, other = swap
-    if column not in formats or other not in formats:
-        return
-    for call in calls:
-        if call.args.get("format") == _written_format(call, formats[column]):
-            call.set("format", _written_format(call, formats[other]))
-
-
-def _written_format(call: exp.Func, written: str) -> exp.Expr | None:
-    """A format as sqlglot holds it in a call of `call`'s kind; None for the call's default."""
-    name = "TO_DATE" if isinstance(call, exp.TsOrDsToDate) else "TO_TIMESTAMP"
-    literal = exp.Literal.string(written).sql(dialect=DIALECT)
-    return parse_one(f"{name}(x, {literal})", dialect=DIALECT).args.get("format")
-
-
-def _swap_in_place(
-    branch: exp.Query, reads: Sequence[ColumnRead], swap: tuple[str, str]
-) -> list[exp.Column]:
-    """Make each of `reads` that reads the swap's column read the other column instead; return
-    the references that now read it."""
-    column, other = swap
-    references = list(branch.find_all(exp.Column))
-    swapped_in: list[exp.Column] = []
-    for read in reads:
-        if read.column != column:
-            continue
-        reference = references[read.position]
-        if reference.name.lower() != column.split(".", 1)[1].lower():
-            raise RuntimeError(f"column {read.position} of the query is not {column}")
-        swapped = reference.copy()
-        swapped.set("this", exp.to_identifier(other.split(".", 1)[1]))
-        if not swapped.table:
-            # Another source of the query may have a column of the other name.
-            swapped.set("table", exp.to_identifier(read.qualifier))
-        if isinstance(reference.parent, exp.Select) and reference.arg_key == "expressions":
-            reference.replace(exp.alias_(swapped, exp.to_identifier(reference.name)))
-        else:
-            reference.replace(swapped)
-            swapped_in.append(swapped)
-    return swapped_in
-
-
-def _swap_everywhere(
-    branch: exp.Query, columns: Sequence[str], swap: tuple[str, str] | None
-) -> None:
-    """Make every reference to the tables of `columns` read them through `_read_through`, with
-    the swap's other column in place of its column."""
-    for table in dict.fromkeys(column.split(".", 1)[0] for column in columns):
-        reads = {
-            column.split(".", 1)[1]: (
-                swap[1] if swap is not None and swap[0] == column else column
-            ).split(".", 1)[1]
-            for column in columns
-            if column.startswith(f"{table}.")
-        }
-        references = [ref for ref in branch.find_all(exp.Table) if _is_served(ref, table)]
-        for reference in references:
-            reference.replace(_read_through(reference, reads))
-        for qualified in branch.find_all(exp.Column):
-            if qualified.args.get("db") and qualified.table.lower() == table.lower():
-                qualified.set("db", None)
-                qualified.set("catalog", None)
-
-
-def _is_served(table: exp.Table, name: str) -> bool:
-    """Whether a reference in an executed tree is the served table `name` (see `executed_tree`)."""
-    return bool(table.args.get("db")) and table.name == name
-
-
-def _rename_ctes(query: exp.Query, suffix: str, taken: set[str]) -> None:
-    """Add `suffix` to every CTE's name, and underscores until the name is not in `taken`, and
-    rename each reference to it, keeping the name the query reads the reference's columns by.
-    Each new name is added to `taken`, which starts with the names the query gives its CTEs."""
-    renamed: dict[str, str] = {}
-    for cte in query.find_all(exp.CTE):
-        name = cte.alias + suffix
-        while name.lower() in taken:
-            name += "_"
-        taken.add(name.lower())
-        renamed[cte.alias.lower()] = name
-        cte.args["alias"].set("this", exp.to_identifier(name))
-    for table in query.find_all(exp.Table):
-        name = renamed.get(table.name.lower())
-        if name is None or table.args.get("db"):
-            continue
-        if not table.args.get("alias"):
-            table.set("alias", exp.TableAlias(this=table.this.copy()))
-        table.set("this", exp.to_identifier(name))
-
-
-def _read_through(table: exp.Table, reads: Mapping[str, str]) -> exp.Subquery:
-    """A subquery over a table reference, under the name the query reads it by, that returns
-    each column of `reads` last, with the values of the column it maps to.
-
-    A PIVOT on the table stays on the subquery; a TABLESAMPLE stays on the table inside it.
-    """
-    source = table.copy()
-    alias = source.args.get("alias") or exp.TableAlias(this=source.this.copy())
-    pivots = source.args.get("pivots")
-    source.set("alias", None)
-    source.set("pivots", None)
-    rest = exp.Star(except_=[exp.column(column) for column in reads])
-    projections = [exp.alias_(exp.column(read), column) for column, read in reads.items()]
-    select = exp.select(rest, *projections).from_(source)
-    return exp.Subquery(this=select, alias=alias, pivots=pivots)
-
-
 # The gate
 
 
@@ -560,7 +355,6 @@ class Gate:
         self.glossary = glossary
         self.engine = engine
         self.receipt_log = receipts_dir / RECEIPT_LOG
-        self.profile = ledger.profile()
         self.questions = Questions()
 
     async def ask(self, question: str, options: tuple[str, ...], agent: str, run_id: str) -> Reply:
@@ -613,8 +407,7 @@ class Gate:
             tree = check_statement(sql, self.schema)
         except Refused as refused:
             raise ToolError(f"refused: {refused.reason}") from None
-        extraction = extract_calls(tree, self.schema, self.profile)
-        receipt = build_receipt(question, sql.strip(), tree, self.schema, self.ledger, extraction)
+        receipt = build_receipt(question, sql.strip(), tree, self.schema, self.ledger)
         try:
             result = self.engine.run(executed_sql(tree, self.schema))
         except Exception as error:
@@ -625,12 +418,6 @@ class Gate:
             raise ToolError(
                 f"the answer has {repeated}; give each output column its own name"
             ) from None
-        what_ifs = [
-            self._what_if(tree, date_swap, swaps)
-            for date_swap in extraction.date_swaps
-            if (swaps := self._swaps(date_swap))
-        ]
-        receipt = receipt.model_copy(update={"what_ifs": tuple(what_ifs)})
         answer = envelope(records)
         self._record(
             "query",
@@ -639,64 +426,10 @@ class Gate:
             {
                 "row_count": len(result.rows),
                 "answer": answer,
-                "receipt": receipt.model_dump(
-                    mode="json", exclude={"what_ifs": {"__all__": {"result"}}}
-                ),
+                "receipt": receipt.model_dump(mode="json"),
             },
         )
         return QueryAnswer(answer=answer, row_count=len(result.rows), receipt=receipt)
-
-    def _swaps(self, date_swap: DateSwap) -> list[tuple[str, str]]:
-        """The swaps a what-if makes: each other date column of a table, in the schema's order,
-        in place of each date column the calls rest on. None when their tables have no other."""
-        return [
-            (column, other) for column in date_swap.columns for other in self._other_dates(column)
-        ]
-
-    def _other_dates(self, column: str) -> list[str]:
-        """The date columns of a date column's table other than it, in the schema's order."""
-        table = column.split(".", 1)[0]
-        names = (f"{table}.{name}" for name in self.schema.tables[table])
-        return [name for name in names if name in self.profile.dates and name != column]
-
-    def _what_if(
-        self, tree: exp.Query, date_swap: DateSwap, swaps: Sequence[tuple[str, str]]
-    ) -> WhatIf:
-        """Write, check and run a what-if; a refusal or failure, writing it included, is returned,
-        not raised."""
-        names = dict.fromkeys([column for column, _ in swaps] + [other for _, other in swaps])
-        columns = tuple(DateColumn(column=name, format=self._date_format(name)) for name in names)
-        written = {
-            "calls": tuple(call.sql for call in date_swap.calls),
-            "swapped_in": "every use" if date_swap.reads is None else "the calls",
-            "columns": columns,
-            "sql": "",
-        }
-        try:
-            formats = {date.column: date.format for date in columns if date.format is not None}
-            written["sql"] = sql = what_if_sql(tree, self.schema, date_swap, swaps, formats)
-        except Exception as error:
-            return WhatIf(**written, status="failed", result=_error(error), row_count=None)
-        try:
-            checked = check_statement(sql, self.schema)
-        except Refused as refused:
-            return WhatIf(**written, status="refused", result=refused.reason, row_count=None)
-        try:
-            result = self.engine.run(executed_sql(checked, self.schema))
-            rows = envelope(_records(result))
-        except RepeatedNames as repeated:
-            reason = (
-                f"the what-if has {repeated}: it labels its rows in {WHAT_IF_COLUMN}, so the "
-                "query's own output columns need other names"
-            )
-            return WhatIf(**written, status="failed", result=reason, row_count=None)
-        except Exception as error:
-            return WhatIf(**written, status="failed", result=_error(error), row_count=None)
-        return WhatIf(**written, status="answered", result=rows, row_count=len(result.rows))
-
-    def _date_format(self, column: str) -> str | None:
-        marks = [row.facts.date for row in self.ledger.about(column) if row.facts.date]
-        return marks[0].format if marks else None
 
     def _record(self, kind: str, agent: str, run_id: str, fields: Mapping[str, Any]) -> None:
         """Append one lookup, search or query to the receipt log, with its agent, run id and
@@ -894,8 +627,7 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
         name="run_query",
         description=(
             "Run one Databricks SQL SELECT over the served tables. Returns the rows and a receipt "
-            "of the judgment calls the query makes; for a date column, also what the answer "
-            "would be with each other date column of its table."
+            "of the judgment calls the query makes."
         ),
     )
     async def run_query_tool(

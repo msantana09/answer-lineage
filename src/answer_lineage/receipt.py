@@ -1,9 +1,9 @@
 """The receipt: every judgment call a query makes, and the ledger rows that back each one.
 
 A receipt is built from the agent's SQL, its checked tree, the served schema and the ledger, with
-no warehouse and no network; the gate adds the what-if queries it ran for the date calls. Its
-parts are pydantic models, so the gate can serialize a receipt with the answer it returns.
-`render_text` writes one for a terminal, and `envelope` wraps a result set as untrusted data.
+no warehouse and no network. Its parts are pydantic models, so the gate can serialize a receipt
+with the answer it returns. `render_text` writes one for a terminal, and `envelope` wraps a
+result set as untrusted data.
 
 Run as `python -m answer_lineage.receipt <file.sql> [--question "<text>"]` from the repo root, it
 checks the query in the file against the MAUDE schema and ledger and prints its receipt, without
@@ -24,7 +24,6 @@ from sqlglot import exp
 
 from answer_lineage.calls import (
     Call,
-    Extraction,
     Refused,
     Schema,
     check_statement,
@@ -88,46 +87,6 @@ class Entry(BaseModel):
         return bool(self.backing) and not self.missing
 
 
-class DateColumn(BaseModel):
-    """A date column a what-if reads, with the format its values are written in."""
-
-    model_config = ConfigDict(frozen=True)
-
-    column: str
-    format: str | None
-    """The format the ledger records for the column; None when it records none."""
-
-
-class WhatIf(BaseModel):
-    """A query the gate wrote for date calls: what the answer would be with each other date
-    column of a table in place of the one the calls use.
-
-    Its rows carry the branch they come from in `what_if_date_column`: `as written` for the
-    agent's query, and `<other> in place of <column>` for each swap.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    written_by: Literal["the gate"] = "the gate"
-    calls: tuple[str, ...]
-    """The date calls it answers, as on their entries: one, or several that cannot be swapped
-    apart, such as a grouped column and the select list that shows it."""
-    swapped_in: Literal["the calls", "every use"]
-    """Where a branch reads the other column: `the calls`, in the calls and the places their
-    SELECT requires to agree with them; `every use`, in every use of the column in the query,
-    when a call reads it through a CTE, subquery or LATERAL VIEW, or through a star or USING."""
-    columns: tuple[DateColumn, ...]
-    """Every date column a branch reads: the calls' own, then the others."""
-    sql: str
-    status: Literal["answered", "refused", "failed"]
-    result: str
-    """The rows inside the untrusted-data envelope when answered; the statement check's reason
-    when refused; when failed, the warehouse's error inside the envelope, or why the rows cannot
-    be read by column name."""
-    row_count: int | None
-    """The number of rows when answered; None otherwise."""
-
-
 class Receipt(BaseModel):
     """What a query's answer rests on."""
 
@@ -143,8 +102,6 @@ class Receipt(BaseModel):
     """Fragments no call could be read from."""
     raw_rows: bool
     """Whether the answer's rows are not each an aggregate over a group."""
-    what_ifs: tuple[WhatIf, ...] = ()
-    """The what-if queries the gate ran for the date calls; none until the query runs."""
 
     @computed_field
     @property
@@ -158,15 +115,10 @@ class Receipt(BaseModel):
 
 
 def build_receipt(
-    question: str | None,
-    sql: str,
-    tree: exp.Query,
-    schema: Schema,
-    ledger: Ledger,
-    extraction: Extraction,
+    question: str | None, sql: str, tree: exp.Query, schema: Schema, ledger: Ledger
 ) -> Receipt:
-    """The receipt for a query that passed the statement check, from the calls `extract_calls`
-    read from its tree with the ledger's profile."""
+    """The receipt for a query that passed the statement check."""
+    extraction = extract_calls(tree, schema, ledger.profile())
     executed = executed_sql(tree, schema)
     return Receipt(
         question=question,
@@ -292,22 +244,6 @@ def render_text(receipt: Receipt) -> str:
     unbacked = receipt.unbacked
     counts = ", ".join(f"{kind} {count}" for kind, count in unbacked.items())
     lines += ["", f"not backed: {sum(unbacked.values())}" + (f" ({counts})" if counts else "")]
-    for what_if in receipt.what_ifs:
-        formats = ", ".join(
-            f"{date.column} ({date.format or 'format not on record'})" for date in what_if.columns
-        )
-        status = what_if.status
-        if what_if.row_count is not None:
-            status += f", {what_if.row_count} rows"
-        lines += [
-            "",
-            f"what-if for {' and '.join(what_if.calls)}, swapped in {what_if.swapped_in}, "
-            f"written by {what_if.written_by}: {status}",
-            f"  columns: {formats}",
-            "  sql:",
-            _indent(_indent(what_if.sql)),
-            what_if.result,
-        ]
     return "\n".join(lines) + "\n"
 
 
@@ -356,8 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"refused: {refused.reason}", file=sys.stderr)
         return 2
     ledger = load_ledger(_REPO / "ledger" / "maude.jsonl")
-    extraction = extract_calls(tree, schema, ledger.profile())
-    receipt = build_receipt(args.question, sql.strip(), tree, schema, ledger, extraction)
+    receipt = build_receipt(args.question, sql.strip(), tree, schema, ledger)
     print(render_text(receipt), end="")
     print(NOT_RUN)
     return 0

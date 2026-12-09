@@ -10,16 +10,15 @@
 # checkout's root. Neither file is sourced. The token reaches Claude only through the environment,
 # which gate.json reads into the Authorization header.
 #
-# A run_query call sends nothing until its answer is ready: the query and its date what-ifs, each
-# up to 300 seconds on the warehouse, with no bound on how many what-ifs a query gets. Claude Code
-# aborts an HTTP tool call after 60 seconds without a first byte and after 5 minutes idle unless
-# the server's entry sets `timeout`, which raises both; gate.json sets it to Claude Code's own
-# default tool limit, about 28 hours, so neither cuts a gate call short.
+# A run_query call sends nothing until its answer is ready: the query, up to 300 seconds on the
+# warehouse. Claude Code aborts an HTTP tool call after 60 seconds without a first byte and after
+# 5 minutes idle unless the server's entry sets `timeout`, which raises both; gate.json sets it to
+# Claude Code's own default tool limit, about 28 hours, so neither cuts a gate call short.
 #
-# An answer also returns every row of every what-if, one run of the query per other date column.
-# Claude Code holds back an MCP tool result over MAX_MCP_OUTPUT_TOKENS (25,000 by default) and
-# this run has no tool to read it another way, so the limit is raised past any result that fits
-# the model's context: the agent reads every row, at the cost of that context.
+# An answer returns every row of the query. Claude Code holds back an MCP tool result over
+# MAX_MCP_OUTPUT_TOKENS (25,000 by default) and this run has no tool to read it another way, so
+# the limit is raised past any result that fits the model's context: the agent reads every row,
+# at the cost of that context.
 set -euo pipefail
 
 if [[ $# -ne 1 || -z $1 ]]; then
