@@ -1,0 +1,49 @@
+from decimal import Decimal
+
+import pytest
+
+from answer_lineage.prose import check_prose
+
+QUESTION = "Someone said only about 70 percent of flights were on time this summer. Is that right?"
+QUERY = (
+    "SELECT AVG(CASE WHEN ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0 THEN 1 ELSE 0 END) "
+    "AS on_time FROM flights WHERE FlightDate BETWEEN '2026-06-01' AND '2026-08-31'"
+)
+
+
+def checked(text: str, rows: list[dict[str, object]]) -> list[tuple[str, bool, tuple[str, ...]]]:
+    numbers = check_prose(text, rows, QUESTION, ["June to August"], QUERY)
+    return [(number.written, number.matched, number.also_in) for number in numbers]
+
+
+def test_a_quoted_figure_the_result_contradicts_is_flagged_and_says_where_it_came_from() -> None:
+    assert checked("Yes, about 70% were on time.", [{"on_time": Decimal("0.7812")}]) == [
+        ("70%", False, ("question",))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("No: 78.1% were on time.", Decimal("0.7812")),
+        ("No: 78 percent were on time.", Decimal("0.7812")),
+        ("No: 78.1% were on time.", 78.12),
+        ("About 13.6 million flights flew.", 13_594_671),
+        ("13,594,671 flights flew.", 13_594_671),
+    ],
+)
+def test_a_number_matches_a_result_value_rounded_to_the_digits_shown(
+    text: str, value: object
+) -> None:
+    assert [matched for _, matched, _ in checked(text, [{"value": value}])] == [True]
+
+
+def test_a_number_off_by_more_than_its_last_digit_is_flagged() -> None:
+    assert checked("No: 78.3% were on time.", [{"on_time": Decimal("0.7812")}]) == [
+        ("78.3%", False, ())
+    ]
+
+
+def test_years_and_calendar_dates_are_not_checked() -> None:
+    text = "From June 1 to 8/31/2026, in summer 2026 (2026-06-01 on), 78% were on time."
+    assert checked(text, [{"on_time": Decimal("0.78")}]) == [("78%", True, ())]
