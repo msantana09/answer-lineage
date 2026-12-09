@@ -8,8 +8,9 @@ of its own.
 
 Every change is appended to `submissions.jsonl` beside the receipt log, one event per line, so a
 gate restart keeps the list. A run that was taken but not reported done when the gate stopped is
-done from the next start on, as failed: the agent's waiting question, if it had one, went with
-the gate.
+done from the next start on, with the gate's restart as its reason: it shows as failed unless its
+agent had already recorded an answer. The agent's waiting question, if it had one, went with the
+gate.
 """
 
 import json
@@ -36,7 +37,7 @@ class Submission:
     exit: int | None = None
     """How the agent exited, as the runner reported it."""
     reason: str | None = None
-    """Why the run failed without an exit status: the runner stopped, or the gate restarted."""
+    """Why the run ended without an exit status: the runner stopped, or the gate restarted."""
 
 
 class NotRunning(Exception):

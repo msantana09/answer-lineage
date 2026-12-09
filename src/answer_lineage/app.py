@@ -1,11 +1,13 @@
 """The browser pages the gate serves to the asker, and the routes the runner takes questions from.
 
-A person signs in once by pasting the asker's token (`/sign-in`), which the gate keeps in an
-HttpOnly cookie; every other page and route here needs the asker's token, from that cookie or a
-bearer header, through `AskerRoutes.is_asker`, so an agent's token opens none of them.
+A person signs in by pasting the asker's token (`/sign-in`), for a session the gate keeps in an
+HttpOnly cookie until sign-out or until the gate stops; every other page and route here needs
+that session or the asker's token as a bearer header, through `AskerRoutes.is_asker`, so an
+agent's token opens none of them.
 
 - `GET /`: a question box with the agent to ask, and every question asked here, newest first,
-  with where its run stands.
+  with where its run stands; its script reads `GET /api/runs/{run id}` every 2 seconds for each
+  run still going and swaps in its new status.
 - `POST /runs`: holds a question for the runner and opens its page.
 - `GET /runs/{run id}`: the run's page: what the agent has done so far, the question it is waiting
   on you for, with its options and a box for your own words, and at the end the asker view, or
@@ -70,6 +72,8 @@ _STYLE = """
   font-variant-numeric:tabular-nums;padding-top:1px}
 .trail code{font-size:12px}
 .trail li.now{color:var(--ink-2);font-weight:400;align-items:center}
+.hd-card .title .meta{align-self:center}
+.tbl.runs{table-layout:fixed}
 .tbl td a{color:var(--ink);font-weight:500}
 .tbl time{white-space:nowrap}
 .signin{margin:64px auto 0;width:100%;max-width:420px}
@@ -88,6 +92,37 @@ _SCRIPT = """
     });
   }
   localize(document);
+  var LIVE = ['queued', 'working', 'waiting'];
+  function state(id) {
+    return fetch('/api/runs/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (r) {
+      if (r.status === 401) { location.href = '/sign-in'; return null; }
+      return r.ok ? r.json() : null;
+    });
+  }
+  var asking = document.querySelector('form[action="/runs"]');
+  if (asking) {
+    asking.addEventListener('submit', function () {
+      asking.querySelector('button[type=submit]').disabled = true;
+    });
+    window.addEventListener('pageshow', function () {
+      asking.querySelector('button[type=submit]').disabled = false;
+    });
+  }
+  function pollRows() {
+    var live = Array.prototype.filter.call(document.querySelectorAll('[data-row]'), function (td) {
+      return LIVE.indexOf(td.getAttribute('data-status')) >= 0;
+    });
+    if (!live.length) return;
+    Promise.all(live.map(function (td) {
+      return state(td.getAttribute('data-row')).then(function (s) {
+        if (s && s.status !== td.getAttribute('data-status')) {
+          td.innerHTML = s.badge;
+          td.setAttribute('data-status', s.status);
+        }
+      }, function () {});
+    })).then(function () { setTimeout(pollRows, 2000); });
+  }
+  setTimeout(pollRows, 2000);
   var run = document.querySelector('[data-run]');
   if (!run) return;
   var id = run.getAttribute('data-run');
@@ -96,25 +131,26 @@ _SCRIPT = """
   var frame = document.querySelector('iframe.answer-frame');
   if (frame) {
     var fit = function () {
-      try { frame.style.height = frame.contentDocument.documentElement.scrollHeight + 'px'; }
-      catch (e) {}
+      try {
+        var border = frame.offsetHeight - frame.clientHeight;
+        var content = frame.contentDocument.documentElement.offsetHeight;
+        frame.style.height = content + border + 'px';
+      } catch (e) {}
     };
     frame.addEventListener('load', fit);
+    window.addEventListener('resize', fit);
     fit();
   }
   var trail = document.getElementById('trail');
   function poll() {
-    fetch('/api/runs/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (r) {
-      if (r.status === 401) { location.href = '/sign-in'; return null; }
-      return r.ok ? r.json() : null;
-    }).then(function (s) {
+    state(id).then(function (s) {
       var changed = s && (s.status !== status || (s.waiting || '') !== waiting);
       if (changed) { location.reload(); return; }
       if (s && trail) { trail.innerHTML = s.trail; localize(trail); }
       setTimeout(poll, 2000);
     }, function () { setTimeout(poll, 2000); });
   }
-  if (['queued', 'working', 'waiting'].indexOf(status) >= 0) setTimeout(poll, 2000);
+  if (LIVE.indexOf(status) >= 0) setTimeout(poll, 2000);
   var ask = document.querySelector('[data-question]');
   if (!ask) return;
   var error = ask.querySelector('.alert');
@@ -133,6 +169,11 @@ _SCRIPT = """
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
     }).then(function (r) {
       if (r.ok) { ask.hidden = true; return; }
+      if (r.status === 401) { location.href = '/sign-in'; return; }
+      if (r.status === 404) {
+        fail(ask.getAttribute('data-agent') + ' is no longer waiting on this question.');
+        return;
+      }
       return r.text().then(fail);
     }, function () {
       fail('The gate did not answer. Check that it is running, then send again.');
@@ -188,21 +229,21 @@ def run_status(submission: Submission, lines: Sequence[Mapping[str, Any]], waiti
     """A run's status from its submission, its receipt lines and whether a question of it waits.
 
     A done run that recorded an answer is answered, or declined when its last answer declines,
-    whatever the agent's exit status; one that recorded none failed, and so did one the runner or
-    a gate restart ended."""
+    whatever the agent's exit status and even when the runner or a gate restart ended it; one that
+    recorded none failed."""
     if not submission.claimed:
         return Status("queued", "Queued", "")
     if not submission.done:
         if waiting:
             return Status("waiting", "Waiting for you", "warning")
         return Status("working", "Working", "")
-    if submission.reason is not None:
-        return Status("failed", "Failed", "danger", submission.reason)
     answers = [line for line in lines if line["kind"] == "answer"]
     if answers:
         if answers[-1].get("declined", False):
             return Status("declined", "Declined", "")
         return Status("answered", "Answered", "success")
+    if submission.reason is not None:
+        return Status("failed", "Failed", "danger", submission.reason)
     agent = AGENT_NAMES.get(submission.agent, submission.agent)
     if submission.exit == 0:
         return Status("failed", "Failed", "danger", f"{agent} stopped without answering")
@@ -284,7 +325,8 @@ def _page(title: str, body: str, crumb: str | None = None, signed_in: bool = Tru
 
 def _alert(tone: str, title: str, text: str) -> str:
     icon = _icon("alert" if tone == "danger" else "info")
-    return f'<div class="alert {tone}">{icon}<div><b>{title}</b><p>{text}</p></div></div>'
+    heading = f"<b>{title}</b>" if title else ""
+    return f'<div class="alert {tone}">{icon}<div>{heading}<p>{text}</p></div></div>'
 
 
 class Ui:
@@ -319,14 +361,15 @@ class Ui:
         if not isinstance(key, str) or not self.asker.is_token(key.strip()):
             return self._sign_in_form(refused=True)
         response = RedirectResponse("/", status_code=303)
-        response.set_cookie(
-            self.asker.cookie, key.strip(), path="/", httponly=True, samesite="strict"
-        )
+        session = self.asker.start_session()
+        response.set_cookie(self.asker.cookie, session, path="/", httponly=True, samesite="strict")
         return response
 
     async def sign_out(self, request: Request) -> Response:
         response = RedirectResponse("/sign-in", status_code=303)
-        response.delete_cookie(self.asker.cookie, path="/", httponly=True, samesite="strict")
+        if self.asker.is_own_page(request):
+            self.asker.end_session(request)
+            response.delete_cookie(self.asker.cookie, path="/", httponly=True, samesite="strict")
         return response
 
     def _sign_in_form(self, refused: bool = False) -> HTMLResponse:
@@ -381,17 +424,22 @@ class Ui:
         else:
             by_run = self._lines_by_run()
             waiting = {question.run_id for question in self.gate.questions.waiting()}
+            statuses = [
+                (s, run_status(s, by_run.get(s.run_id, []), s.run_id in waiting))
+                for s in submissions
+            ]
             rows = "".join(
                 "<tr>"
                 f'<td><a class="cl" href="/runs/{escape(s.run_id)}">{escape(s.question)}</a></td>'
                 f"<td>{AGENT_NAMES.get(s.agent, escape(s.agent))}</td>"
-                f"<td>{run_status(s, by_run.get(s.run_id, []), s.run_id in waiting).badge()}</td>"
+                f'<td data-row="{escape(s.run_id)}" data-status="{status.key}">'
+                f"{status.badge()}</td>"
                 f"<td>{_time(s.submitted_at, day=True)}</td>"
                 "</tr>"
-                for s in submissions
+                for s, status in statuses
             )
             listing = (
-                '<div class="tbox"><table class="tbl"><colgroup><col>'
+                '<div class="tbox"><table class="tbl runs"><colgroup><col>'
                 '<col style="width:80px"><col style="width:140px"><col style="width:130px">'
                 "</colgroup><thead><tr><th>Question</th><th>Agent</th><th>Status</th>"
                 f"<th>Asked</th></tr></thead><tbody>{rows}</tbody></table></div>"
@@ -432,27 +480,31 @@ class Ui:
         asked = [q for q in self.gate.questions.waiting() if q.run_id == run_id]
         status = run_status(submission, lines, bool(asked))
         agent = AGENT_NAMES.get(submission.agent, submission.agent)
-        reviewer = (
-            f'<div class="acts"><a class="btn" href="/runs/{escape(run_id)}/reviewer" '
-            'target="_blank" rel="noopener">Reviewer view</a></div>'
-            if status.key in ("answered", "declined")
-            else ""
-        )
-        parts = [
-            '<section class="hd-card"><div class="title"><div>'
-            f"<h1>{escape(submission.question)}</h1></div>{reviewer}</div>"
-            f'<div class="meta">{status.badge()}<span>{agent}</span>'
-            f'<span class="mono">{escape(run_id)}</span></div></section>'
-        ]
+        ended_on_answer = status.key in ("answered", "declined")
+        if ended_on_answer:
+            # The asker view below opens with the question, the run and the agent.
+            parts = [
+                '<section class="hd-card"><div class="title"><div class="meta">'
+                f"{status.badge()}</div>"
+                f'<div class="acts"><a class="btn" href="/runs/{escape(run_id)}/reviewer" '
+                'target="_blank" rel="noopener">Reviewer view</a></div></div></section>'
+            ]
+        else:
+            parts = [
+                '<section class="hd-card"><div class="title"><div>'
+                f"<h1>{escape(submission.question)}</h1></div></div>"
+                f'<div class="meta">{status.badge()}<span>{agent}</span>'
+                f'<span class="mono">{escape(run_id)}</span></div></section>'
+            ]
         if status.key == "queued":
             parts.append(
                 _alert(
                     "info",
-                    "Waiting for the runner.",
-                    "It starts once <code>scripts/serve_ui_runs.sh</code> is running.",
+                    "",
+                    "Questions start once <code>scripts/serve_ui_runs.sh</code> is running.",
                 )
             )
-        if asked:
+        if status.key == "waiting":
             parts.append(self._ask_card(asked[0].id, agent, asked[0].question, asked[0].options))
         if status.key == "failed":
             parts.append(
@@ -464,7 +516,7 @@ class Ui:
             )
         steps = trail_html(lines, status, submission.agent)
         trail = f'<ol class="steps trail" id="trail">{steps}</ol>'
-        if status.key in ("answered", "declined"):
+        if ended_on_answer:
             parts.append(
                 f'<iframe class="answer-frame" src="/runs/{escape(run_id)}/asker" '
                 'sandbox="allow-same-origin" title="The answer"></iframe>'
@@ -485,7 +537,8 @@ class Ui:
             for number, option in enumerate(options, start=1)
         )
         return (
-            f'<section class="hd-card" data-question="{escape(question_id)}">'
+            f'<section class="hd-card" data-question="{escape(question_id)}" '
+            f'data-agent="{escape(agent)}">'
             f'<span class="sect-t">{agent} asks you</span>'
             f'<p class="rq">{escape(question)}</p><div class="opts">{buttons}</div>'
             '<form class="reply"><label class="input"><input name="words" required '
@@ -507,6 +560,7 @@ class Ui:
         return JSONResponse(
             {
                 "status": status.key,
+                "badge": status.badge(),
                 "reason": status.reason,
                 "waiting": asked[0].id if asked else None,
                 "trail": trail_html(lines, status, submission.agent),

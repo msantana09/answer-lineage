@@ -77,11 +77,11 @@ you browse from, through `scripts/serve_ui_runs.sh`.
 1. Forward the gate's port: `ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8471:127.0.0.1:8471 <gate host>`
 2. Start the runner in a terminal at the checkout's root: `scripts/serve_ui_runs.sh`
 3. Open http://127.0.0.1:8471 and paste the asker's key, `ANSWER_LINEAGE_ASKER_TOKEN` from
-   `.env.secrets`, once.
+   `.env.secrets`. The browser stays signed in until you sign out or the gate restarts.
 
 The runner takes each question as it arrives and runs it at once, so several can run together;
 each run's events go to `runs/ui/events/`. Stop it with Ctrl-C: the runs it started stop and show
-as failed. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
+as failed, unless their agent had already answered. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
 stops at the first question it does not know, which ends that run.
 
 ## Layout

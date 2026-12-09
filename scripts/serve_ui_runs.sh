@@ -9,8 +9,9 @@
 #
 # Each run's events go to runs/ui/events/<run id>.jsonl, and for Codex the session file it
 # recorded to <run id>.session.jsonl. Stopping the runner (Ctrl-C) stops the runs it started and
-# reports each to the gate as failed: the runner stopped during the run. While the gate does not
-# answer, the runner says so and keeps asking every 2 seconds.
+# reports each to the gate as stopped, which shows as failed unless its agent had already answered.
+# While the gate does not answer, the runner says so and keeps asking every 2 seconds, for new
+# questions and for a run's end alike.
 #
 # Reads the asker's token, ANSWER_LINEAGE_ASKER_TOKEN, with both agents' tokens from .env.secrets
 # before any run starts; the asker's token reaches curl on its standard input. The other settings
@@ -45,14 +46,27 @@ gate() {
   printf 'Authorization: Bearer %s\n' "$asker_token" | curl -sS --fail-with-body -H @- "$@"
 }
 
-# report <run id> <body>: tells the gate the run is done. A refusal is printed and the runner goes
-# on: the gate refuses a run it already ended, as it does every run in progress when it restarts.
+# report <run id> <body>: tells the gate the run is done. A failure is printed; it returns 1 only
+# when the gate was not reached. A refusal is final: the gate refuses a run it already ended, as it
+# does every run in progress when it restarts.
 report() {
-  local answer
-  if ! answer=$(gate -X POST -H 'Content-Type: application/json' --data-binary "$2" \
-    "$base/runner/$1/done" 2>&1); then
+  local answer code=0
+  answer=$(gate -X POST -H 'Content-Type: application/json' --data-binary "$2" \
+    "$base/runner/$1/done" 2>&1) || code=$?
+  if ((code != 0)); then
     echo "serve_ui_runs.sh: the gate did not take the end of $1: $answer" >&2
   fi
+  # curl exits 22 when the gate answered with an error status; any other failure reached no gate.
+  ((code == 0 || code == 22))
+}
+
+# finish <run id> <body>: reports the run done, asking again every POLL_SECONDS until the gate is
+# reached, and only then drops its marker, so stopping the runner meanwhile still reports it.
+finish() {
+  until report "$1" "$2"; do
+    sleep "$POLL_SECONDS"
+  done
+  rm -f "$running/$1"
 }
 
 # serve <run id> <agent> <question>: runs the agent on the question and reports how it exited.
@@ -63,14 +77,12 @@ serve() {
     claude) run_claude "$question" "$run_id" "$events" || status=$? ;;
     codex) run_codex "$question" "$run_id" "$events" "$dir/events/$run_id.session.jsonl" || status=$? ;;
     *)
-      report "$run_id" "$(jq -cn --arg agent "$agent" '{reason: "no agent is named \($agent)"}')"
-      rm -f "$running/$run_id"
+      finish "$run_id" "$(jq -cn --arg agent "$agent" '{reason: "no agent is named \($agent)"}')"
       return
       ;;
   esac
   echo "ended $run_id: $agent exited $status"
-  report "$run_id" "$(jq -cn --argjson exit "$status" '{exit: $exit}')"
-  rm -f "$running/$run_id"
+  finish "$run_id" "$(jq -cn --argjson exit "$status" '{exit: $exit}')"
 }
 
 # descendants <pid>: prints every process the process started, and theirs, one per line.
@@ -82,12 +94,13 @@ descendants() {
   done
 }
 
-# Reports every run in progress as stopped, then stops the runs and the agents they started.
+# Reports every run in progress as stopped, once each, then stops the runs and the agents they
+# started.
 cleanup() {
   local marker pids
   for marker in "$running"/*; do
     if [[ -e $marker ]]; then
-      report "$(basename "$marker")" "$STOPPED"
+      report "$(basename "$marker")" "$STOPPED" || true
     fi
   done
   pids=$(for pid in $(jobs -p); do

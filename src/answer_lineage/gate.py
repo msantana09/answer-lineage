@@ -24,10 +24,12 @@ the repo, and serves on 0.0.0.0 at the configured port inside its container; a r
 the container publishes the port on 127.0.0.1 only.
 """
 
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -897,23 +899,31 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
     return app
 
 
+def _digest(session: str) -> str:
+    return hashlib.sha256(session.encode()).hexdigest()
+
+
 class AskerRoutes:
     """The asker's routes: `GET /questions` lists the waiting questions, oldest first;
     `POST /questions/{id}` replies to one with `{"option": n}` (counted from 1) or
     `{"words": "..."}`; `GET /runs/{run id}/asker` and `/runs/{run id}/reviewer` are a run's two
     views, from its last answer; `POST /references/{question id}` with `{"sql": "..."}` runs that
     question's reference query and returns `{"question_id", "sql", "rows"}` as one JSON line. All
-    need the asker's token, as a bearer header or in the cookie the browser pages' sign-in sets
-    (`app.py`), which also owe their check to `is_asker`; an agent's token is turned away, so no
-    agent answers its own question, reads a view or runs a reference."""
+    need the asker's token as a bearer header, or the session the browser pages' sign-in keeps in
+    a cookie (`app.py`), whose pages also owe their check to `is_asker`; an agent's token is
+    turned away, so no agent answers its own question, reads a view or runs a reference."""
 
     cookie = "answer_lineage_asker"
-    """The cookie the browser pages' sign-in keeps the asker's token in."""
+    """The cookie the browser pages' sign-in keeps a session in: a random value the gate made at
+    sign-in, never the asker's token, since a browser sends a 127.0.0.1 cookie to every port of
+    127.0.0.1. It opens the asker's routes until sign-out or until the gate stops."""
 
     def __init__(self, gate: Gate, token: str) -> None:
         self.gate = gate
         self.questions = gate.questions
         self.token = token
+        self._sessions: set[str] = set()
+        """The SHA-256 digests of the sessions signed in and not signed out."""
 
     async def view(self, request: Request) -> Response:
         if not self.is_asker(request):
@@ -948,17 +958,36 @@ class AskerRoutes:
         """Whether `presented` is the asker's token, compared in constant time."""
         return hmac.compare_digest(presented.encode(), self.token.encode())
 
+    def start_session(self) -> str:
+        """A new session for the sign-in cookie to hold."""
+        session = secrets.token_urlsafe(32)
+        self._sessions.add(_digest(session))
+        return session
+
+    def end_session(self, request: Request) -> None:
+        """Sign out the session the request's cookie holds, if any."""
+        cookie = request.cookies.get(self.cookie)
+        if cookie is not None:
+            self._sessions.discard(_digest(cookie))
+
     def is_asker(self, request: Request) -> bool:
-        """Whether the request carries the asker's token as a bearer header, or in the sign-in
-        cookie the browser pages set. A request other than GET or HEAD that holds only the cookie
-        must come from a page of the gate's own origin: SameSite does not tell one port of
-        127.0.0.1 from another, so a page served on another port could otherwise post with it."""
+        """Whether the request carries the asker's token as a bearer header, or a signed-in
+        session in the sign-in cookie, sent from the gate's own pages (`is_own_page`). A session
+        is looked up by its digest, so the lookup's timing tells nothing of the value."""
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() == "bearer" and self.is_token(token):
             return True
         cookie = request.cookies.get(self.cookie)
-        if cookie is None or not self.is_token(cookie):
+        if cookie is None or _digest(cookie) not in self._sessions:
             return False
+        return self.is_own_page(request)
+
+    @staticmethod
+    def is_own_page(request: Request) -> bool:
+        """Whether a request a browser may send with the sign-in cookie comes from a page of the
+        gate's own origin: always for GET and HEAD, else only with that Origin. SameSite does not
+        tell one port of 127.0.0.1 from another, so a page served on another port could otherwise
+        post with the cookie."""
         if request.method in ("GET", "HEAD"):
             return True
         return request.headers.get("origin") == f"http://{request.headers.get('host')}"
