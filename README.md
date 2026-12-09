@@ -15,7 +15,7 @@ person asking said, and which the agent chose on its own.
 - **The gate** is an [MCP](https://modelcontextprotocol.io) server and holds the only warehouse
   login. Agents get five tools: search the glossary, look up what is on record about a table,
   column or code value, ask the person who asked what they mean (with options), run a query to
-  explore, and answer with one final query.
+  explore, and answer with one final query, or decline when the data cannot answer.
 - **The glossary** defines the business terms the data supports and the certified measures, each
   with a stored calculation a person signed off once.
 - **The statement check** parses each query before it runs and refuses anything that is not one

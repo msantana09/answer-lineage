@@ -755,6 +755,18 @@ async def test_a_later_answer_replaces_the_earlier_one_which_the_reviewer_still_
 
 
 @pytest.mark.anyio
+async def test_a_declined_answer_is_recorded_and_shown_as_declined(tmp_path: Path):
+    async with serving(RecordingEngine(), tmp_path) as url, agent(url, CODEX) as client:
+        arguments = {"sql": ON_TIME_SQL, "text": "The data ends in September.", "declined": True}
+        structured(await client.call_tool("answer", arguments))
+        async with asker(url) as http:
+            page = (await http.get("/runs/run-1/asker")).text
+
+    assert log_lines(tmp_path)[-1]["declined"] is True
+    assert "The agent declined: it says the data cannot answer the question." in page
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("arguments", "question", "refusal"),
     [
@@ -770,6 +782,11 @@ async def test_a_later_answer_replaces_the_earlier_one_which_the_reviewer_still_
             "result returned (none in this run)",
         ),
         ({"sql": ON_TIME_SQL, "text": "12"}, None, "refused: the call carries no question"),
+        (
+            {"sql": ON_TIME_SQL, "text": "{on_time_pct}% were on time."},
+            E1,
+            "refused: the text holds the blank {on_time_pct}, and the gate fills nothing in",
+        ),
     ],
 )
 async def test_an_answer_that_cannot_be_checked_is_refused_and_runs_nothing(

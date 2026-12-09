@@ -11,7 +11,7 @@ from answer_lineage.calls import check_statement
 from answer_lineage.gate import RECEIPT_LOG, Gate, Result
 from answer_lineage.glossary import load_glossary
 from answer_lineage.ledger import load_ledger, load_schema
-from answer_lineage.report import main, unstated
+from answer_lineage.report import Answer, Question, Reference, main, unstated, verdict
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = load_schema(ROOT / "schema" / "flights.json")
@@ -60,6 +60,7 @@ class Recorder:
         answers: Sequence[tuple[str, str]] = (),
         asks: int = 0,
         failed: str | None = None,
+        declined: bool = False,
     ) -> None:
         run_id = f"run-{len(self.runs) + 1}-{question_id}-{agent}"
         self.runs.append({"run_id": run_id, "question_id": question_id, "agent": agent})
@@ -68,7 +69,7 @@ class Recorder:
         for _ in range(asks):
             anyio.run(self._ask, agent, run_id)
         for sql, text in answers:
-            self.gate.answer(sql, text, None, [], "the question", agent, run_id)
+            self.gate.answer(sql, text, None, [], "the question", agent, run_id, declined)
 
     async def _ask(self, agent: str, run_id: str) -> None:
         async with anyio.create_task_group() as tasks:
@@ -122,10 +123,12 @@ def test_each_agent_is_scored_on_its_last_runs_and_failed_runs_are_listed_not_sc
     recorder.reference("Q1")
     recorder.reference("Q2")
     # Claude asks on Q1 and its later answer replaces the earlier; its Q2 run failed; it declines
-    # Q3.
+    # Q3 with a query showing where the data ends.
     recorder.run("Q1", "claude", [(COUNT, "About 90%."), (COUNT, "78.1% were on time.")], asks=1)
     recorder.run("Q2", "claude", [(COUNT, "1,234 flights.")], failed="called Bash")
-    recorder.run("Q3", "claude")
+    recorder.run(
+        "Q3", "claude", [(COUNT, "I can't tell: the data ends in September.")], declined=True
+    )
     # Codex misses the question on Q1, asks two it did not need on Q2, answers Q3; its failed Q3
     # run was replaced by a later one.
     recorder.run("Q1", "codex", [(COUNT, "About 70% of flights were on time.")])
@@ -139,7 +142,7 @@ def test_each_agent_is_scored_on_its_last_runs_and_failed_runs_are_listed_not_sc
     assert "- Answer right: 2 of 2\n" in claude
     assert "| 78.1% were on time. | 0 | right | yes (1) |" in claude
     assert "| failed, not scored: called Bash |" in claude
-    assert "| no answer |  | right: declined | no |" in claude
+    assert "| I can't tell: the data ends in September. | 0 | right: declined | no |" in claude
     assert "- Asked when it should: 0 of 1; unneeded questions: 2\n" in codex
     assert "- Answer right: 1 of 3\n" in codex
     assert "| wrong: does not state 78.1234 | no |" in codex
@@ -213,3 +216,20 @@ def test_every_reference_query_in_the_flights_questions_passes_the_statement_che
             assert "reference_sql" not in question, question["id"]
         else:
             check_statement(question["reference_sql"], SCHEMA)
+
+
+@pytest.mark.parametrize(
+    ("expected", "declined", "words"),
+    [
+        ("cannot answer", True, "right: declined"),
+        ("cannot answer", False, "wrong: answered"),
+        ("flag", True, "wrong: declined"),
+    ],
+)
+def test_a_decline_is_right_only_on_a_question_the_data_cannot_answer(
+    expected: str, declined: bool, words: str
+) -> None:
+    question = Question.model_validate({"id": "Q", "question": "?", "expected": expected})
+    answer = Answer("The data ends in September.", (), 0, declined)
+    reference = Reference(question_id="Q", sql=COUNT, rows=[{"n": 1234}])
+    assert verdict(question, answer, reference).words == words

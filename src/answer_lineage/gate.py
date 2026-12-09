@@ -78,6 +78,8 @@ RUN_HEADER = "x-answer-lineage-run"
 QUESTION_HEADER = "x-answer-lineage-question"
 """The question the run answers, percent-encoded, as its launcher was given it."""
 RECEIPT_LOG = "receipts.jsonl"
+_BLANK = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+"""A `{name}` blank in a written answer, left for a value to be filled in."""
 AGENTS = ("claude", "codex")
 ASKER = "asker"
 """Who the receipt log names on the lines the asker's routes write."""
@@ -478,14 +480,23 @@ class Gate:
         question: str,
         agent: str,
         run_id: str,
+        declined: bool,
     ) -> FinalAnswer:
         """Run the run's final query and record it as the run's answer; raise `ToolError` when it
         is refused or fails.
 
-        The written answer's numbers are checked against the result, and the query's assumptions
-        compared with the certified measure it names and the asker's replies it cites. A later
-        answer in the same run replaces this one; both stay in the log.
+        `declined` records that the agent says the data cannot answer the question; its query
+        then shows what the data does hold. Text holding a `{name}` blank is refused: the gate
+        records the text as written. The written answer's numbers are checked against the result,
+        and the query's assumptions compared with the certified measure it names and the asker's
+        replies it cites. A later answer in the same run replaces this one; both stay in the log.
         """
+        blank = _BLANK.search(text)
+        if blank is not None:
+            raise ToolError(
+                f"refused: the text holds the blank {blank[0]}, and the gate fills nothing in; "
+                "write the figures from rows a query you already ran returned"
+            )
         if measure is not None:
             names = [m.name for m in self.glossary.measures]
             if measure.lower() not in {name.lower() for name in names}:
@@ -528,6 +539,7 @@ class Gate:
                 "sql": sql.strip(),
                 "text": text,
                 "measure": comparison.measure,
+                "declined": declined,
                 "based_on": [citation.model_dump(mode="json") for citation in based_on],
                 "row_count": len(records),
                 "answer": rows,
@@ -817,8 +829,10 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
         name="answer",
         description=(
             "Answer the question: the gate runs this one final query, records it with your written "
-            "answer as the run's answer, and returns its rows; the numbers in your written answer "
-            "must come from them. Calling it again replaces the answer."
+            "answer as the run's answer, and returns its rows. Your written answer is recorded as "
+            "you write it, so state its figures from rows a query you already ran returned. When "
+            "the data cannot answer the question, set declined, say why, and use the query to "
+            "show what the data holds. Calling it again replaces the answer."
         ),
     )
     async def answer_tool(
@@ -840,11 +854,14 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
                 )
             ),
         ] = None,
+        declined: Annotated[
+            bool, Field(description="True when the data cannot answer the question")
+        ] = False,
     ) -> Annotated[CallToolResult, FinalAnswer]:
         run_id = _run_id(ctx)
         question = _asked_question(ctx)
         final = await anyio.to_thread.run_sync(
-            gate.answer, sql, text, measure, based_on or [], question, _agent(), run_id
+            gate.answer, sql, text, measure, based_on or [], question, _agent(), run_id, declined
         )
         note = "Recorded as the run's answer; calling answer again replaces it."
         return CallToolResult(

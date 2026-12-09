@@ -17,12 +17,12 @@ The two scores, per agent, over its runs that did not fail:
   the asker anything on. Only a missed question counts against the agent; its questions on the
   other questions are counted beside the score as unneeded questions, never subtracted.
 - **Answer right**: the run's answer is its last `answer` line. On a `cannot answer` question it
-  is right when there is none, as the agent declined. Otherwise it is right when its text states
-  every value of the question's one reference row: a number as the gate's number check matches
-  one (rounded to the digits the text shows, times 100 before a `%`, scaled by a scale word), a
-  `<column>_percent` share only by a number written with `%` or `percent`; any other value by
-  itself as a whole word, as the data writes it (codes are upper case), or, when the row has a
-  `<column>_name` beside it, by that name anywhere in the text, ignoring case.
+  is right when the agent declined in it. Otherwise it is right when it does not decline and its
+  text states every value of the question's one reference row: a number as the gate's number
+  check matches one (rounded to the digits the text shows, times 100 before a `%`, scaled by a
+  scale word), a `<column>_percent` share only by a number written with `%` or `percent`; any
+  other value by itself as a whole word, as the data writes it (codes are upper case), or, when
+  the row has a `<column>_name` beside it, by that name anywhere in the text, ignoring case.
 
 `references.jsonl` can hold more than one line for a question, when a corrected reference query
 ran again into the same directory; the last one is the question's reference.
@@ -109,6 +109,8 @@ class _AnswerLine(BaseModel):
 
     text: str
     comparison: Comparison
+    declined: bool = False
+    """Absent from the answers the gate recorded before it took a decline."""
 
 
 @dataclass(frozen=True)
@@ -128,6 +130,7 @@ class Answer:
     text: str
     calls: tuple[AnswerCall, ...]
     flag_count: int
+    declined: bool
 
 
 @dataclass(frozen=True)
@@ -241,7 +244,7 @@ def _answer(line: _AnswerLine) -> Answer:
         )
         for assumption in line.comparison.assumptions
     ]
-    return Answer(line.text, tuple(dict.fromkeys(calls)), line.comparison.flag_count)
+    return Answer(line.text, tuple(dict.fromkeys(calls)), line.comparison.flag_count, line.declined)
 
 
 def _lines(path: Path) -> Iterable[tuple[str, str]]:
@@ -344,12 +347,16 @@ def _number(value: object) -> Decimal | None:
 
 
 def verdict(question: Question, answer: Answer | None, reference: Reference | None) -> Verdict:
-    """Whether the answer is right, by the question's reference or, on a `cannot answer`
-    question, by whether the agent declined."""
+    """Whether the answer is right: on a `cannot answer` question, whether the agent declined;
+    on any other, whether it answered without declining and stated the question's reference."""
     if question.expected == CANNOT_ANSWER:
         if answer is None:
+            return Verdict(True, False, "wrong: no answer")
+        if answer.declined:
             return Verdict(True, True, "right: declined")
         return Verdict(True, False, "wrong: answered")
+    if answer is not None and answer.declined:
+        return Verdict(True, False, "wrong: declined")
     if reference is None:
         return Verdict(False, False, "no reference")
     if len(reference.rows) != 1:

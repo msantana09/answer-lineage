@@ -144,8 +144,18 @@ def _answer_parts(
         if noted:
             numbers += f"From the definition or query, not the result: {escape(', '.join(noted))}. "
         numbers += f"{matched} of {checked} numbers match it."
+    # Answers the gate recorded before it took a decline carry no `declined`.
+    declined = answer.get("declined", False)
     parts = [
         "<h2>The agent's answer</h2>",
+        *(
+            [
+                "<p><strong>The agent declined: it says the data cannot answer the "
+                "question.</strong></p>"
+            ]
+            if declined
+            else []
+        ),
         f'<div class="answer">{escape(answer["text"])}</div>',
         f'<p class="muted">Its wording and verdict are not checked. {numbers}</p>',
         "<h2>Result</h2>",
