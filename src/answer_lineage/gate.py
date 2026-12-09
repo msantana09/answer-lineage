@@ -258,7 +258,7 @@ class SearchAnswer(BaseModel):
 
 # The ledger, by name
 
-# A column name, as anything up to a space or `=` (MAUDE's include `UDI-DI`), and a code value.
+# A column name, as anything up to a space or `=`, hyphens included, and a code value.
 _COLUMN = re.compile(r"(?P<column>[^\s=]+)(?:\s*=\s*'(?P<value>(?:[^']|'')*)')?")
 COVERAGE = " -> "
 

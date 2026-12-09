@@ -51,7 +51,7 @@ class Profile:
     """What measured data says about columns, each named `table.COLUMN` as the schema spells it."""
 
     dates: frozenset[str]
-    """Columns that hold dates (in MAUDE, `MM/DD/YYYY` strings)."""
+    """Columns that hold dates."""
     coded: frozenset[str]
     """Columns that hold a short list of code values."""
     unique: frozenset[str]
@@ -145,7 +145,7 @@ _ALLOWED_NODES: frozenset[type[exp.Expr]] = frozenset(
         exp.Values,  # VALUES (...), (...): rows written into the query
         exp.TableSample,  # TABLESAMPLE (10 PERCENT), (100 ROWS), (BUCKET 1 OUT OF 10)
         exp.Pivot,  # PIVOT and UNPIVOT
-        exp.PivotAlias,  # the 'D' AS death of PIVOT (... FOR EVENT_TYPE IN ('D' AS death))
+        exp.PivotAlias,  # the 'B' AS weather of PIVOT (... FOR Code IN ('B' AS weather))
         # Clauses
         exp.Where,
         exp.Group,
@@ -564,7 +564,7 @@ def _schema_table_references(tree: exp.Query) -> list[exp.Table]:
     """Every table node that names a schema table, as opposed to a CTE in scope where it is used.
 
     A CTE is visible only to the query that defines it and the CTEs after it, so the same name
-    can be a CTE in one place and a table in another (`WITH mdrfoi AS (SELECT ... FROM mdrfoi)`).
+    can be a CTE in one place and a table in another (`WITH flights AS (SELECT ... FROM flights)`).
     """
     cte_references: set[int] = set()
     for scope in traverse_scope(tree):
@@ -628,7 +628,7 @@ def _check_nodes(tree: exp.Query) -> None:
         prune=lambda node: isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier)
     ):
         kind = type(node)
-        # `mdrfoi@v1` parses as the table aliased by a parameter.
+        # `flights@v1` parses as the table aliased by a parameter.
         version_alias = kind is exp.Parameter and isinstance(node.parent, exp.TableAlias)
         if kind is exp.Version or version_alias:
             raise Refused(_TIME_TRAVEL)
@@ -835,7 +835,7 @@ def _check_linked(select: exp.Select, written: list[exp.Expr]) -> None:
         if _source_name(source) not in reached:
             written_source = _written_source(source, written)
             # qualify renames the second of two sources written with one name and no alias
-            # (`mdrfoi_2`), and qualifies the columns written with that name by the first.
+            # (`flights_2`), and qualifies the columns written with that name by the first.
             written_name = _source_name(written_source).lower()
             if written_name and written_names.count(written_name) > 1:
                 raise _same_name(written_source)
@@ -1388,7 +1388,7 @@ class _Extractor:
         """The coded source column whose value an expression holds, as `table.COLUMN`.
 
         The expression is the column, or the column under functions that keep its values apart
-        (see `_key_operand`), such as `upper(EVENT_TYPE)`, or in a COALESCE with literal defaults;
+        (see `_key_operand`), such as `upper(Origin)`, or in a COALESCE with literal defaults;
         or a column of a CTE or subquery that selects such an expression under that name, in
         every branch of a set operation; or an element of an array of such expressions
         (`_array_elements`).

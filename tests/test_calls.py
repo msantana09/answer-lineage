@@ -15,7 +15,7 @@ from answer_lineage.calls import (
 
 SCHEMA = Schema(
     catalog="main",
-    schema="maude",
+    schema="dataset",
     tables={
         **{
             table: dict.fromkeys(columns, "STRING")
@@ -149,7 +149,7 @@ ALLOWED = [
         id="ANDs split, an OR kept whole",
     ),
     pytest.param(
-        "select event_type, count(*) from Maude.MDRFOI where event_type in ('D', 'IN') "
+        "select event_type, count(*) from Dataset.MDRFOI where event_type in ('D', 'IN') "
         "group by event_type",
         [
             filter_("mdrfoi.EVENT_TYPE IN ('D', 'IN')", "mdrfoi.EVENT_TYPE"),
@@ -1383,11 +1383,11 @@ ALLOWED = [
     ),
     pytest.param(
         "WITH device AS (SELECT * FROM device WHERE BRAND_NAME = 'X') SELECT count(*) AS n "
-        "FROM device WHERE MDR_REPORT_KEY IN (SELECT MDR_REPORT_KEY FROM main.maude.device)",
+        "FROM device WHERE MDR_REPORT_KEY IN (SELECT MDR_REPORT_KEY FROM main.dataset.device)",
         [
             filter_("device.BRAND_NAME = 'X'", "device.BRAND_NAME"),
             filter_(
-                "device.MDR_REPORT_KEY IN (SELECT device.MDR_REPORT_KEY FROM main.maude.device)",
+                "device.MDR_REPORT_KEY IN (SELECT device.MDR_REPORT_KEY FROM main.dataset.device)",
                 "device.MDR_REPORT_KEY",
             ),
             count_rows("device", fanned_out=False),
@@ -2277,22 +2277,22 @@ def test_executed_sql_gives_the_same_calls(sql: str):
     ("sql", "executed"),
     [
         (
-            "SELECT count(*) FROM mdrfoi AS m JOIN maude.device AS d "
+            "SELECT count(*) FROM mdrfoi AS m JOIN dataset.device AS d "
             "ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY -- deaths only\nWHERE m.EVENT_TYPE = 'D'",
-            "SELECT COUNT(*) FROM main.maude.mdrfoi AS m JOIN main.maude.device AS d "
+            "SELECT COUNT(*) FROM main.dataset.mdrfoi AS m JOIN main.dataset.device AS d "
             "ON m.MDR_REPORT_KEY = d.MDR_REPORT_KEY WHERE m.EVENT_TYPE = 'D'",
         ),
         (
             "WITH mdrfoi AS (SELECT * FROM mdrfoi WHERE EVENT_TYPE = 'D') "
             "SELECT count(*) FROM MDRFOI",
-            "WITH mdrfoi AS (SELECT * FROM main.maude.mdrfoi WHERE EVENT_TYPE = 'D') "
+            "WITH mdrfoi AS (SELECT * FROM main.dataset.mdrfoi WHERE EVENT_TYPE = 'D') "
             "SELECT COUNT(*) FROM MDRFOI",
         ),
         (
-            "SELECT FOI_TEXT FROM Main.MAUDE.FoiText "
+            "SELECT FOI_TEXT FROM Main.DATASET.FoiText "
             "WHERE MDR_REPORT_KEY IN (SELECT MDR_REPORT_KEY FROM foidevproblem)",
-            "SELECT FOI_TEXT FROM main.maude.foitext "
-            "WHERE MDR_REPORT_KEY IN (SELECT MDR_REPORT_KEY FROM main.maude.foidevproblem)",
+            "SELECT FOI_TEXT FROM main.dataset.foitext "
+            "WHERE MDR_REPORT_KEY IN (SELECT MDR_REPORT_KEY FROM main.dataset.foidevproblem)",
         ),
     ],
 )
@@ -2321,10 +2321,10 @@ def test_executed_sql_names_every_table_fully(sql: str, executed: str):
         ("EXECUTE IMMEDIATE 'DROP TABLE mdrfoi'", "only a SELECT"),
         ("SET spark.sql.ansi.enabled = false", "only a SELECT"),
         ("USE CATALOG system", "only a SELECT"),
-        ("SELECT * FROM system.access.audit", "outside main.maude"),
-        ("SELECT * FROM samples.nyctaxi.trips", "outside main.maude"),
-        ("SELECT * FROM information_schema.tables", "outside main.maude"),
-        ("SELECT * FROM other.maude.mdrfoi", "outside main.maude"),
+        ("SELECT * FROM system.access.audit", "outside main.dataset"),
+        ("SELECT * FROM samples.nyctaxi.trips", "outside main.dataset"),
+        ("SELECT * FROM information_schema.tables", "outside main.dataset"),
+        ("SELECT * FROM other.dataset.mdrfoi", "outside main.dataset"),
         ("SELECT * FROM recalls", "unknown table recalls"),
         ("SELECT * FROM IDENTIFIER('mdrfoi')", "is not a table"),
         ("SELECT * FROM read_files('/Volumes/x')", "is not a table"),
@@ -2332,8 +2332,8 @@ def test_executed_sql_names_every_table_fully(sql: str, executed: str):
         ("SELECT ai_query('model', FOI_TEXT) FROM foitext", "function ai_query"),
         ("SELECT http_request('GET', 'https://example.com') FROM mdrfoi", "function http_request"),
         ("SELECT current_user() FROM mdrfoi", "function current_user"),
-        ("SELECT maude.btrim(FOI_TEXT) FROM foitext", "not a built-in function"),
-        ("SELECT maude.upper(FOI_TEXT) FROM foitext", "not a built-in function"),
+        ("SELECT dataset.btrim(FOI_TEXT) FROM foitext", "not a built-in function"),
+        ("SELECT dataset.upper(FOI_TEXT) FROM foitext", "not a built-in function"),
         ("SELECT * FROM mdrfoi CROSS JOIN device", "CROSS JOIN"),
         ("SELECT * FROM mdrfoi JOIN device", "^device is not linked to mdrfoi by"),
         ("SELECT * FROM mdrfoi JOIN device ON TRUE", "^device is not linked to mdrfoi by"),

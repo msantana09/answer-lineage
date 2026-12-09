@@ -6,7 +6,7 @@ with the answer it returns. `render_text` writes one for a terminal, and `envelo
 result set as untrusted data.
 
 Run as `python -m answer_lineage.receipt <file.sql> [--question "<text>"]` from the repo root, it
-checks the query in the file against the MAUDE schema and ledger and prints its receipt, without
+checks the query in the file against the flights schema and ledger and prints its receipt, without
 running it.
 """
 
@@ -254,9 +254,9 @@ def _indent(text: str) -> str:
 def envelope(rows: Sequence[Mapping[str, Any]]) -> str:
     """A result set inside one untrusted-data envelope, one JSON object per row.
 
-    MAUDE text is written by outside parties and can hold anything, instructions included. Every
-    `<` in the rows is written as the JSON escape \\u003c, which reads back as `<`, so no value
-    can write the closing marker and end the envelope early. A date or timestamp is written in
+    A dataset value can hold anything, instructions included. Every `<` in the rows is written as
+    the JSON escape \\u003c, which reads back as `<`, so no value can write the closing marker and
+    end the envelope early. A date or timestamp is written in
     ISO 8601 and a decimal as its exact digits, both as JSON strings.
     """
     body = [
@@ -279,19 +279,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Print the receipt for the query in a file; exit 2 when the statement check refuses it."""
     parser = argparse.ArgumentParser(
         prog="python -m answer_lineage.receipt",
-        description="Check a query against the MAUDE schema and ledger and print its receipt.",
+        description="Check a query against the flights schema and ledger and print its receipt.",
     )
     parser.add_argument("file", type=Path, help="a file holding one SQL query")
     parser.add_argument("--question", help="the question the query answers")
     args = parser.parse_args(argv)
     sql = args.file.read_text(encoding="utf-8")
-    schema = load_schema(_REPO / "schema" / "maude.json")
+    schema = load_schema(_REPO / "schema" / "flights.json")
     try:
         tree = check_statement(sql, schema)
     except Refused as refused:
         print(f"refused: {refused.reason}", file=sys.stderr)
         return 2
-    ledger = load_ledger(_REPO / "ledger" / "maude.jsonl")
+    ledger = load_ledger(_REPO / "ledger" / "flights.jsonl")
     receipt = build_receipt(args.question, sql.strip(), tree, schema, ledger)
     print(render_text(receipt), end="")
     print(NOT_RUN)
