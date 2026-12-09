@@ -1,21 +1,25 @@
 """The browser pages the gate serves to the asker, and the routes the runner takes questions from.
 
-A person signs in by pasting the asker's token (`/sign-in`), for a session the gate keeps in an
-HttpOnly cookie until sign-out or until the gate stops; every other page and route here needs
-that session or the asker's token as a bearer header, through `AskerRoutes.is_asker`, so an
-agent's token opens none of them.
+The pages and the calls their script makes take no key: the gate is published on 127.0.0.1 only,
+and an agent has no tool that sends a request to it other than its MCP connection. A request that
+changes something (asking, replying) is refused unless its Origin is the gate's own, so a page of
+another site open in the same browser can do neither. The pages reach only the runs asked here.
 
-- `GET /`: a question box with the agent to ask, and every question asked here, newest first,
-  with where its run stands; its script reads `GET /api/runs/{run id}` every 2 seconds for each
-  run still going and swaps in its new status.
+- `GET /`: a question box, and every question asked here, newest first, with the agent that took
+  it and where its run stands; its script reads `GET /api/runs/{run id}` every 2 seconds for each
+  run still going and swaps in its new status and agent.
 - `POST /runs`: holds a question for the runner and opens its page.
 - `GET /runs/{run id}`: the run's page: what the agent has done so far, the question it is waiting
   on you for, with its options and a box for your own words, and at the end the asker view, or
   why the run failed. Its script reads `GET /api/runs/{run id}` every 2 seconds and reloads the
-  page when the run's state changes.
-- `POST /runner/claim` and `POST /runner/{run id}/done`: scripts/serve_ui_runs.sh takes the oldest
-  question no runner has taken (204 when there is none) and reports how its agent exited
-  (`{"exit": n}`) or why it has no exit status (`{"reason": "..."}`).
+  page when the run's state changes, and sends a reply to
+  `POST /api/runs/{run id}/questions/{question id}`.
+- `GET /runs/{run id}/views/asker` and `/views/reviewer`: the run's two views.
+- `POST /runner/claim` and `POST /runner/{run id}/done`: scripts/serve_ui_runs.sh, holding the
+  asker's token, takes the oldest question no runner has taken for the agent it runs
+  (`{"agent": "claude"}` or `"codex"`; 204 when there is none) and reports how its agent exited
+  (`{"exit": n}`) or why it has no exit status (`{"reason": "..."}`). An agent's token opens
+  neither.
 
 Every value from a person, an agent or the dataset is escaped. The pages inline `style/` and a
 little script; they load nothing from elsewhere.
@@ -30,7 +34,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.routing import Route
 
 from answer_lineage.submissions import NotRunning, Submission
@@ -39,6 +49,7 @@ if TYPE_CHECKING:
     from answer_lineage.gate import AskerRoutes, Gate
 
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
+"""The agents a runner can run, by the name it claims a run with, and the name the pages show."""
 _STYLE_DIR = Path(__file__).parent / "style"
 _KIT = "".join(
     (_STYLE_DIR / name).read_text(encoding="utf-8") for name in ("tokens.css", "app.css")
@@ -53,14 +64,7 @@ _STYLE = """
   font:inherit;font-size:14px;color:var(--ink)}
 .field::placeholder{color:var(--ink-2)}
 .field:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.seg label{position:relative;padding:0 10px;height:28px;display:flex;align-items:center;
-  color:var(--ink-2);font-weight:500;border-right:1px solid var(--border-strong);
-  background:var(--surface);font-size:13px;cursor:pointer}
-.seg label:last-child{border-right:0}
-.seg input{position:absolute;opacity:0;pointer-events:none}
-.seg label:has(input:checked){background:var(--accent-soft);color:var(--accent-ink)}
-.seg label:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:-2px}
-.ask-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ask-row{display:flex;justify-content:flex-end}
 .opts{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
 .opts .btn{height:auto;min-height:30px;padding:5px 12px;white-space:normal;text-align:left}
 .reply{display:flex;gap:8px}
@@ -76,8 +80,6 @@ _STYLE = """
 .tbl.runs{table-layout:fixed}
 .tbl td a{color:var(--ink);font-weight:500}
 .tbl time{white-space:nowrap}
-.signin{margin:64px auto 0;width:100%;max-width:420px}
-.signin .input{width:100%}
 """
 
 _SCRIPT = """
@@ -95,7 +97,6 @@ _SCRIPT = """
   var LIVE = ['queued', 'working', 'waiting'];
   function state(id) {
     return fetch('/api/runs/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (r) {
-      if (r.status === 401) { location.href = '/sign-in'; return null; }
       return r.ok ? r.json() : null;
     });
   }
@@ -118,6 +119,7 @@ _SCRIPT = """
         if (s && s.status !== td.getAttribute('data-status')) {
           td.innerHTML = s.badge;
           td.setAttribute('data-status', s.status);
+          td.previousElementSibling.textContent = s.agent || '';
         }
       }, function () {});
     })).then(function () { setTimeout(pollRows, 2000); });
@@ -151,7 +153,7 @@ _SCRIPT = """
     }, function () { setTimeout(poll, 2000); });
   }
   if (LIVE.indexOf(status) >= 0) setTimeout(poll, 2000);
-  var ask = document.querySelector('[data-question]');
+  var ask = document.querySelector('[data-reply]');
   if (!ask) return;
   var error = ask.querySelector('.alert');
   function enable(on) {
@@ -164,12 +166,10 @@ _SCRIPT = """
   }
   function send(body) {
     enable(false);
-    var url = '/questions/' + encodeURIComponent(ask.getAttribute('data-question'));
-    fetch(url, {
+    fetch(ask.getAttribute('data-reply'), {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
     }).then(function (r) {
       if (r.ok) { ask.hidden = true; return; }
-      if (r.status === 401) { location.href = '/sign-in'; return; }
       if (r.status === 404) {
         fail(ask.getAttribute('data-agent') + ' is no longer waiting on this question.');
         return;
@@ -225,6 +225,11 @@ class Status:
         return f'<span class="badge {self.tone}"><span class="dot"></span>{self.label}</span>'
 
 
+def agent_name(agent: str | None) -> str:
+    """The agent's name as the pages show it; empty for a run no runner has taken."""
+    return "" if agent is None else AGENT_NAMES[agent]
+
+
 def run_status(submission: Submission, lines: Sequence[Mapping[str, Any]], waiting: bool) -> Status:
     """A run's status from its submission, its receipt lines and whether a question of it waits.
 
@@ -244,7 +249,7 @@ def run_status(submission: Submission, lines: Sequence[Mapping[str, Any]], waiti
         return Status("answered", "Answered", "success")
     if submission.reason is not None:
         return Status("failed", "Failed", "danger", submission.reason)
-    agent = AGENT_NAMES.get(submission.agent, submission.agent)
+    agent = agent_name(submission.agent)
     if submission.exit == 0:
         return Status("failed", "Failed", "danger", f"{agent} stopped without answering")
     return Status("failed", "Failed", "danger", f"{agent} exited with status {submission.exit}")
@@ -282,12 +287,12 @@ def _trail_text(line: Mapping[str, Any]) -> str:
     return escape(kind)
 
 
-def trail_html(lines: Sequence[Mapping[str, Any]], status: Status, agent: str) -> str:
+def trail_html(lines: Sequence[Mapping[str, Any]], status: Status, agent: str | None) -> str:
     """The run's steps as list items, with a last item saying what is going on while it runs."""
     items = [f"<li>{_time(line['at'])}<span>{_trail_text(line)}</span></li>" for line in lines]
     now = {
         "queued": "Waiting for the runner to start it",
-        "working": f"{AGENT_NAMES.get(agent, agent)} is working",
+        "working": f"{agent_name(agent)} is working",
         "waiting": "Waiting for your reply",
     }.get(status.key)
     if now is not None:
@@ -297,27 +302,20 @@ def trail_html(lines: Sequence[Mapping[str, Any]], status: Status, agent: str) -
     return "".join(items)
 
 
-def _page(title: str, body: str, crumb: str | None = None, signed_in: bool = True) -> HTMLResponse:
+def _page(title: str, body: str, crumb: str | None = None) -> HTMLResponse:
     trail = (
         f'<a href="/">Questions</a>{_icon("chev")}<b>{escape(crumb)}</b>'
         if crumb is not None
         else "<b>Questions</b>"
     )
-    sign_out = (
-        '<form method="post" action="/sign-out"><button class="btn sm" type="submit">Sign out'
-        "</button></form>"
-        if signed_in
-        else ""
-    )
     home = f'<a class="brand" href="/">{_MARK}<span>answer-lineage</span></a>'
-    crumbs = f"{home}{_icon('chev')}{trail}" if signed_in else home
     return HTMLResponse(
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="color-scheme" content="light">'
         f"<title>{escape(title)}</title><style>{_KIT}{_STYLE}</style></head>"
-        f'<body>{_ICONS}<div class="app"><header class="topbar"><div class="crumb">{crumbs}</div>'
-        f'<div class="right">{sign_out}</div></header>'
+        f'<body>{_ICONS}<div class="app"><header class="topbar"><div class="crumb">{home}'
+        f"{_icon('chev')}{trail}</div></header>"
         f'<main class="a-content"><div class="col">{body}</div></main></div>'
         f"<script>{_SCRIPT}</script></body></html>\n"
     )
@@ -329,8 +327,17 @@ def _alert(tone: str, title: str, text: str) -> str:
     return f'<div class="alert {tone}">{icon}<div>{heading}<p>{text}</p></div></div>'
 
 
+def _same_origin(request: Request) -> bool:
+    """Whether a request comes from a page of the gate's own origin, as a browser's Origin header
+    says on every POST. A page of another site, or of another port of 127.0.0.1, sends its own."""
+    return request.headers.get("origin") == f"http://{request.headers.get('host')}"
+
+
+_OTHER_ORIGIN = "refused: the request did not come from the gate's own pages"
+
+
 class Ui:
-    """The pages and the runner's routes, behind the asker check `AskerRoutes` owns."""
+    """The pages, which take no key, and the runner's routes, behind the asker's token."""
 
     def __init__(self, gate: Gate, asker: AskerRoutes) -> None:
         self.gate = gate
@@ -340,73 +347,21 @@ class Ui:
     def routes(self) -> list[Route]:
         return [
             Route("/", self.home, methods=["GET"]),
-            Route("/sign-in", self.sign_in_page, methods=["GET"]),
-            Route("/sign-in", self.sign_in, methods=["POST"]),
-            Route("/sign-out", self.sign_out, methods=["POST"]),
             Route("/runs", self.submit, methods=["POST"]),
             Route("/runs/{run_id}", self.run_page, methods=["GET"]),
+            Route("/runs/{run_id}/views/{view}", self.view, methods=["GET"]),
             Route("/api/runs/{run_id}", self.run_state, methods=["GET"]),
+            Route("/api/runs/{run_id}/questions/{question_id}", self.reply, methods=["POST"]),
             Route("/runner/claim", self.claim, methods=["POST"]),
             Route("/runner/{run_id}/done", self.done, methods=["POST"]),
         ]
 
-    # Signing in
-
-    async def sign_in_page(self, request: Request) -> Response:
-        return self._sign_in_form()
-
-    async def sign_in(self, request: Request) -> Response:
-        form = await request.form()
-        key = form.get("key")
-        if not isinstance(key, str) or not self.asker.is_token(key.strip()):
-            return self._sign_in_form(refused=True)
-        response = RedirectResponse("/", status_code=303)
-        session = self.asker.start_session()
-        response.set_cookie(self.asker.cookie, session, path="/", httponly=True, samesite="strict")
-        return response
-
-    async def sign_out(self, request: Request) -> Response:
-        response = RedirectResponse("/sign-in", status_code=303)
-        if self.asker.is_own_page(request):
-            self.asker.end_session(request)
-            response.delete_cookie(self.asker.cookie, path="/", httponly=True, samesite="strict")
-        return response
-
-    def _sign_in_form(self, refused: bool = False) -> HTMLResponse:
-        error = (
-            _alert("danger", "That is not the asker's key.", "Copy it again and paste it whole.")
-            if refused
-            else ""
-        )
-        body = (
-            '<form class="state signin" method="post" action="/sign-in">'
-            "<h2>Sign in</h2>"
-            "<p>Paste the asker's key: <code>ANSWER_LINEAGE_ASKER_TOKEN</code> in "
-            "<code>.env.secrets</code>.</p>"
-            f"{error}"
-            '<label class="input"><input type="password" name="key" required '
-            'autocomplete="current-password" aria-label="Asker\'s key"></label>'
-            '<div class="acts"><button class="btn pri" type="submit">Sign in</button></div>'
-            "</form>"
-        )
-        page = _page("Sign in", body, signed_in=False)
-        if refused:
-            page.status_code = 401
-        return page
-
     # The home page and asking
 
     async def home(self, request: Request) -> Response:
-        if not self.asker.is_asker(request):
-            return RedirectResponse("/sign-in", status_code=303)
         return self._home()
 
-    def _home(self, error: str = "", question: str = "", agent: str = "claude") -> HTMLResponse:
-        choices = "".join(
-            f'<label><input type="radio" name="agent" value="{name}"'
-            f"{' checked' if name == agent else ''}>{label}</label>"
-            for name, label in AGENT_NAMES.items()
-        )
+    def _home(self, error: str = "", question: str = "") -> HTMLResponse:
         form = (
             '<form class="hd-card" method="post" action="/runs">'
             '<h1><label for="question">Ask about US flights</label></h1>'
@@ -414,9 +369,7 @@ class Ui:
             '<textarea class="field" id="question" name="question" required '
             'placeholder="What share of flights arrived on time last summer?">'
             f"{escape(question)}</textarea>"
-            '<div class="ask-row"><div class="seg" role="radiogroup" aria-label="Agent">'
-            f"{choices}</div>"
-            '<button class="btn pri" type="submit">Ask</button></div></form>'
+            '<div class="ask-row"><button class="btn pri" type="submit">Ask</button></div></form>'
         )
         submissions = self.submissions.newest_first()
         if not submissions:
@@ -431,7 +384,7 @@ class Ui:
             rows = "".join(
                 "<tr>"
                 f'<td><a class="cl" href="/runs/{escape(s.run_id)}">{escape(s.question)}</a></td>'
-                f"<td>{AGENT_NAMES.get(s.agent, escape(s.agent))}</td>"
+                f"<td>{agent_name(s.agent)}</td>"
                 f'<td data-row="{escape(s.run_id)}" data-status="{status.key}">'
                 f"{status.badge()}</td>"
                 f"<td>{_time(s.submitted_at, day=True)}</td>"
@@ -448,27 +401,22 @@ class Ui:
         return _page("Questions", body)
 
     async def submit(self, request: Request) -> Response:
-        if not self.asker.is_asker(request):
-            return RedirectResponse("/sign-in", status_code=303)
+        if not _same_origin(request):
+            return PlainTextResponse(_OTHER_ORIGIN, status_code=403)
         form = await request.form()
-        question, agent = form.get("question"), form.get("agent")
+        question = form.get("question")
         question = question.strip() if isinstance(question, str) else ""
-        if not isinstance(agent, str) or agent not in AGENT_NAMES:
-            agent = ""
-        if not question or not agent:
-            missing = "Write a question" if not question else "Pick an agent"
-            error = _alert("danger", f"{missing}, then press Ask.", "Nothing was sent.")
-            page = self._home(error, question, agent or "claude")
+        if not question:
+            error = _alert("danger", "Write a question, then press Ask.", "Nothing was sent.")
+            page = self._home(error)
             page.status_code = 400
             return page
-        submission = self.submissions.submit(question, agent)
+        submission = self.submissions.submit(question)
         return RedirectResponse(f"/runs/{submission.run_id}", status_code=303)
 
     # A run
 
     async def run_page(self, request: Request) -> Response:
-        if not self.asker.is_asker(request):
-            return RedirectResponse("/sign-in", status_code=303)
         submission = self.submissions.get(request.path_params["run_id"])
         if submission is None:
             body = _alert("danger", "No question was asked here with that run.", "")
@@ -479,21 +427,23 @@ class Ui:
         lines = self.gate.run_lines(run_id)
         asked = [q for q in self.gate.questions.waiting() if q.run_id == run_id]
         status = run_status(submission, lines, bool(asked))
-        agent = AGENT_NAMES.get(submission.agent, submission.agent)
+        agent = agent_name(submission.agent)
+        views = f"/runs/{escape(run_id)}/views"
         ended_on_answer = status.key in ("answered", "declined")
         if ended_on_answer:
             # The asker view below opens with the question, the run and the agent.
             parts = [
                 '<section class="hd-card"><div class="title"><div class="meta">'
                 f"{status.badge()}</div>"
-                f'<div class="acts"><a class="btn" href="/runs/{escape(run_id)}/reviewer" '
+                f'<div class="acts"><a class="btn" href="{views}/reviewer" '
                 'target="_blank" rel="noopener">Reviewer view</a></div></div></section>'
             ]
         else:
+            named = f"<span>{agent}</span>" if agent else ""
             parts = [
                 '<section class="hd-card"><div class="title"><div>'
                 f"<h1>{escape(submission.question)}</h1></div></div>"
-                f'<div class="meta">{status.badge()}<span>{agent}</span>'
+                f'<div class="meta">{status.badge()}{named}'
                 f'<span class="mono">{escape(run_id)}</span></div></section>'
             ]
         if status.key == "queued":
@@ -505,7 +455,8 @@ class Ui:
                 )
             )
         if status.key == "waiting":
-            parts.append(self._ask_card(asked[0].id, agent, asked[0].question, asked[0].options))
+            reply = f"/api/runs/{escape(run_id)}/questions/{escape(asked[0].id)}"
+            parts.append(self._ask_card(reply, agent, asked[0].question, asked[0].options))
         if status.key == "failed":
             parts.append(
                 _alert(
@@ -518,7 +469,7 @@ class Ui:
         trail = f'<ol class="steps trail" id="trail">{steps}</ol>'
         if ended_on_answer:
             parts.append(
-                f'<iframe class="answer-frame" src="/runs/{escape(run_id)}/asker" '
+                f'<iframe class="answer-frame" src="{views}/asker" '
                 'sandbox="allow-same-origin" title="The answer"></iframe>'
                 f'<details class="tech"><summary>{_icon("chev")}What the agent did · '
                 f"{len(lines)} steps</summary>{trail}</details>"
@@ -531,14 +482,15 @@ class Ui:
         )
         return _page(submission.question, body, submission.question)
 
-    def _ask_card(self, question_id: str, agent: str, question: str, options: Sequence[str]) -> str:
+    def _ask_card(self, reply: str, agent: str, question: str, options: Sequence[str]) -> str:
+        """The agent's waiting question, with its options and a box for words; `reply` is the
+        route its reply goes to, already escaped."""
         buttons = "".join(
             f'<button class="btn" type="button" data-option="{number}">{escape(option)}</button>'
             for number, option in enumerate(options, start=1)
         )
         return (
-            f'<section class="hd-card" data-question="{escape(question_id)}" '
-            f'data-agent="{escape(agent)}">'
+            f'<section class="hd-card" data-reply="{reply}" data-agent="{escape(agent)}">'
             f'<span class="sect-t">{agent} asks you</span>'
             f'<p class="rq">{escape(question)}</p><div class="opts">{buttons}</div>'
             '<form class="reply"><label class="input"><input name="words" required '
@@ -548,9 +500,13 @@ class Ui:
             "<p></p></div></div></section>"
         )
 
+    async def view(self, request: Request) -> Response:
+        run_id = request.path_params["run_id"]
+        if self.submissions.get(run_id) is None:
+            return PlainTextResponse("no question was asked here with that run", status_code=404)
+        return self.asker.view_page(run_id, request.path_params["view"])
+
     async def run_state(self, request: Request) -> Response:
-        if not self.asker.is_asker(request):
-            return JSONResponse({"error": "the asker's token is required"}, status_code=401)
         submission = self.submissions.get(request.path_params["run_id"])
         if submission is None:
             return JSONResponse({"error": "no question was asked with that run"}, status_code=404)
@@ -562,17 +518,37 @@ class Ui:
                 "status": status.key,
                 "badge": status.badge(),
                 "reason": status.reason,
+                "agent": agent_name(submission.agent) or None,
                 "waiting": asked[0].id if asked else None,
                 "trail": trail_html(lines, status, submission.agent),
             }
         )
+
+    async def reply(self, request: Request) -> Response:
+        """A reply to the agent's waiting question, as `POST /questions/{id}` takes it, for a
+        question of a run asked here."""
+        if not _same_origin(request):
+            return PlainTextResponse(_OTHER_ORIGIN, status_code=403)
+        run_id, question_id = request.path_params["run_id"], request.path_params["question_id"]
+        waiting = {(q.run_id, q.id) for q in self.gate.questions.waiting()}
+        if self.submissions.get(run_id) is None or (run_id, question_id) not in waiting:
+            return PlainTextResponse("no such question is waiting", status_code=404)
+        return await self.asker.reply(request, question_id)
 
     # The runner
 
     async def claim(self, request: Request) -> Response:
         if not self.asker.is_asker(request):
             return JSONResponse({"error": "the asker's token is required"}, status_code=401)
-        submission = self.submissions.claim()
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        agent = body.get("agent") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or len(body) != 1 or agent not in AGENT_NAMES:
+            names = " or ".join(f'"{name}"' for name in AGENT_NAMES)
+            return JSONResponse({"error": f'send {{"agent": {names}}}'}, status_code=400)
+        submission = self.submissions.claim(agent)
         if submission is None:
             return Response(status_code=204)
         return JSONResponse(

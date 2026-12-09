@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Run the questions people ask in the browser, until stopped: take each one from the gate as it
-# arrives, run its agent (Claude Code or Codex) on it with the gate's tools and nothing else, and
-# tell the gate how the agent exited. Each run starts in the background as soon as it is taken,
-# so a run waiting on its asker's reply holds up no other. The person follows the run, replies to
-# the agent's questions and reads the answer in the browser.
+# arrives, run the agent on it with the gate's tools and nothing else, and tell the gate how the
+# agent exited. The agent is Claude Code, or Codex with --agent codex; the gate records which one
+# took each run, and the browser names it. Each run starts in the background as soon as it is
+# taken, so a run waiting on its asker's reply holds up no other. The person follows the run,
+# replies to the agent's questions and reads the answer in the browser.
 #
-# Usage: scripts/serve_ui_runs.sh
+# Usage: scripts/serve_ui_runs.sh [--agent claude|codex]
 #
 # Each run's events go to runs/ui/events/<run id>.jsonl, and for Codex the session file it
 # recorded to <run id>.session.jsonl. Stopping the runner (Ctrl-C) stops the runs it started and
@@ -13,13 +14,17 @@
 # While the gate does not answer, the runner says so and keeps asking every 2 seconds, for new
 # questions and for a run's end alike.
 #
-# Reads the asker's token, ANSWER_LINEAGE_ASKER_TOKEN, with both agents' tokens from .env.secrets
-# before any run starts; the asker's token reaches curl on its standard input. The other settings
-# it reads, and how each agent is held to the gate's tools: agents.sh.
+# Reads the asker's token, ANSWER_LINEAGE_ASKER_TOKEN, with the agent's token from .env.secrets
+# before any run starts; the asker's token reaches curl on its standard input. For Codex, checks
+# first that Codex is signed in for these runs. The other settings it reads, and how each agent is
+# held to the gate's tools: agents.sh.
 set -euo pipefail
 
-if [[ $# -ne 0 ]]; then
-  echo "usage: scripts/serve_ui_runs.sh" >&2
+agent=claude
+if [[ $# -eq 2 && $1 == --agent && ($2 == claude || $2 == codex) ]]; then
+  agent=$2
+elif [[ $# -ne 0 ]]; then
+  echo "usage: scripts/serve_ui_runs.sh [--agent claude|codex]" >&2
   exit 2
 fi
 
@@ -30,9 +35,12 @@ POLL_SECONDS=2
 STOPPED='{"reason": "the runner stopped during the run"}'
 
 gate_up
-codex_signed_in
-claude_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CLAUDE_TOKEN)
-codex_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CODEX_TOKEN)
+if [[ $agent == codex ]]; then
+  codex_signed_in
+  codex_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CODEX_TOKEN)
+else
+  claude_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CLAUDE_TOKEN)
+fi
 asker_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_ASKER_TOKEN)
 base="http://$ANSWER_LINEAGE_GATE_HOST:$ANSWER_LINEAGE_GATE_PORT"
 
@@ -69,17 +77,13 @@ finish() {
   rm -f "$running/$1"
 }
 
-# serve <run id> <agent> <question>: runs the agent on the question and reports how it exited.
+# serve <run id> <question>: runs the agent on the question and reports how it exited.
 serve() {
-  local run_id=$1 agent=$2 question=$3 status=0
+  local run_id=$1 question=$2 status=0
   local events="$dir/events/$run_id.jsonl"
   case $agent in
     claude) run_claude "$question" "$run_id" "$events" || status=$? ;;
     codex) run_codex "$question" "$run_id" "$events" "$dir/events/$run_id.session.jsonl" || status=$? ;;
-    *)
-      finish "$run_id" "$(jq -cn --arg agent "$agent" '{reason: "no agent is named \($agent)"}')"
-      return
-      ;;
   esac
   echo "ended $run_id: $agent exited $status"
   finish "$run_id" "$(jq -cn --argjson exit "$status" '{exit: $exit}')"
@@ -116,9 +120,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-echo "Taking the browser's questions from $base; stop with Ctrl-C."
+claim=$(jq -cn --arg agent "$agent" '{agent: $agent}')
+echo "Taking the browser's questions from $base for $agent; stop with Ctrl-C."
 while true; do
-  if ! claimed=$(gate -X POST "$base/runner/claim" 2>&1); then
+  if ! claimed=$(gate -X POST -H 'Content-Type: application/json' --data-binary "$claim" \
+    "$base/runner/claim" 2>&1); then
     echo "serve_ui_runs.sh: the gate did not answer: $claimed" >&2
     sleep "$POLL_SECONDS"
     continue
@@ -128,9 +134,8 @@ while true; do
     continue
   fi
   run_id=$(jq -r '.run_id' <<<"$claimed")
-  agent=$(jq -r '.agent' <<<"$claimed")
   question=$(jq -r '.question' <<<"$claimed")
   touch "$running/$run_id"
   echo "started $run_id: $agent"
-  serve "$run_id" "$agent" "$question" &
+  serve "$run_id" "$question" &
 done
