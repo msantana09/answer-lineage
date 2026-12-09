@@ -55,14 +55,13 @@ The run report reads that directory and the question file and prints Markdown: p
 scores and a row per question. **Asked when it should** counts the questions it should have asked
 the person about and did; questions it asked when it did not need to are counted beside it, never
 subtracted. **Answer right** counts the final answers that state every value of the question's
-reference row (a number rounded to the digits the answer shows, a code or its name as words), or,
-on a question the data cannot answer, the runs that declined. The report also shows each reference
-query with its result, where the two agents' final queries made different calls, and the failed
-runs, which are not scored. To save it:
+reference row (a number rounded to the digits the answer shows, a share only with `%` or
+`percent`, a code as the data writes it or its name), or, on a question the data cannot answer,
+the runs that declined. The report also shows each reference query with its result, where the two
+agents' final queries made different calls, and the failed runs, which are not scored.
 
-```sh
-uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > report.md
-```
+The report (`python -m answer_lineage.report <question file> <run directory>`) prints to
+standard output; save that as `runs/<UTC date>/report.md`.
 
 ## Layout
 
@@ -75,7 +74,7 @@ uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > 
 | `ledger/` | What is known about each column and code value, per dataset |
 | `glossary/` | The business terms and certified measures, per dataset |
 | `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views |
-| `questions/` | The question files the runs take: per question its `id`, `level`, `question`, `intended_meaning` (what its asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data cannot answer it, `reference_sql`, one row of the values a right answer states |
+| `questions/` | The question files the runs take: per question its `id`, `level`, `question`, `intended_meaning` (what its asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data cannot answer it, `reference_sql`: one row of the values a right answer states, where a column named `<x>_percent` is a share in percent (stated only with `%` or `percent`) and a column named `<x>_name` is the name that may state column `<x>`'s code |
 | `gate.json`, `codex.toml` | How Claude Code and Codex reach the gate, with its tools only |
 | `.env.template` | The settings the gate and the launchers read |
 

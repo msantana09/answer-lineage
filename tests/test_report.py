@@ -79,8 +79,9 @@ class Recorder:
             (question,) = self.gate.questions.waiting()
             self.gate.questions.answer(question.id, 1, None)
 
-    def reference(self, question_id: str) -> None:
-        columns, row = REFERENCES[question_id]
+    def reference(self, question_id: str, row: tuple[Any, ...] | None = None) -> None:
+        columns, stored = REFERENCES[question_id]
+        row = stored if row is None else row
         self.gate.engine = Rows(columns, row)
         self.references.append(self.gate.reference(question_id, COUNT))
 
@@ -116,6 +117,8 @@ def section(text: str, heading: str) -> str:
 def test_each_agent_is_scored_on_its_last_runs_and_failed_runs_are_listed_not_scored(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], recorder: Recorder
 ):
+    # Q1's reference ran again after a correction: the later line is its reference.
+    recorder.reference("Q1", (Decimal("90.5"),))
     recorder.reference("Q1")
     recorder.reference("Q2")
     # Claude asks on Q1 and its later answer replaces the earlier; its Q2 run failed; it declines
@@ -156,15 +159,19 @@ SPIRIT = {"airline": "NK", "airline_name": "Spirit Air Lines"}
 @pytest.mark.parametrize(
     ("text", "row", "missing"),
     [
-        ("78.1% were on time.", {"rate": 78.1234}, []),
-        ("0.78 of flights were on time.", {"rate": 78.1234}, ["78.1234"]),
-        ("About 78% were on time.", {"rate": "78.1234"}, []),
-        ("78.3% were on time.", {"rate": "78.1234"}, ["78.1234"]),
+        ("78.1% were on time.", {"on_time_percent": 78.1234}, []),
+        ("0.78 of flights were on time.", {"on_time_percent": 78.1234}, ["78.1234"]),
+        ("About 78 percent were on time.", {"on_time_percent": "78.1234"}, []),
+        ("78.3% were on time.", {"on_time_percent": "78.1234"}, ["78.1234"]),
+        ("5 causes; weather is one.", {"weather_percent": 5.3}, ["5.3"]),
+        ("Weather: 5%.", {"weather_percent": 5.3}, []),
         ("13.6 million flights.", {"flights": 13_594_671}, []),
-        ("Spirit (nk) was worst.", SPIRIT, []),
+        ("Spirit (NK) was worst.", SPIRIT, []),
+        ("Spirit (nk) was worst.", SPIRIT, ["NK"]),
         ("spirit air lines was worst.", SPIRIT, []),
         ("Spirit Airlines was worst.", SPIRIT, ["NK"]),
         ("NKX was worst.", {"airline": "NK"}, ["NK"]),
+        ("Late as ever, oh well.", {"airline": "AS", "other": "OH"}, ["AS", "OH"]),
     ],
 )
 def test_a_reference_value_is_stated_at_the_digits_shown_or_by_its_code_or_name(

@@ -11,9 +11,10 @@
 # to.
 #
 # Before any agent runs, each question's reference_sql runs once per run directory on the gate's
-# reference route, with the asker's token, and its rows go to references.jsonl; a question
-# already there is skipped on a re-run. A refused or failed reference query stops the script
-# before any agent runs.
+# reference route, with the asker's token, and its rows go to references.jsonl. A re-run skips a
+# question whose reference_sql is already there unchanged; a corrected one runs again and its
+# line is appended, which the report takes over the earlier one. A refused or failed reference
+# query stops the script before any agent runs.
 #
 # For the whole run, scripts/stand_in.sh answers the agents' questions as the person who asked,
 # from the same question file, writing its replies to stand_in.log in the run directory. It
@@ -181,8 +182,11 @@ references_url="http://$ANSWER_LINEAGE_GATE_HOST:$ANSWER_LINEAGE_GATE_PORT/refer
 for ((index = 0; index < count; index++)); do
   question_id=$(jq -r ".[$index].id" <<<"$questions")
   sql=$(jq -r ".[$index].reference_sql // empty" <<<"$questions")
-  if [[ -z $sql ]] || [[ $(jq -s --arg id "$question_id" 'any(.[]; .question_id == $id)' \
-    "$dir/references.jsonl") == true ]]; then
+  # The gate records the query with its surrounding whitespace removed.
+  if [[ -z $sql ]] || [[ $(jq -s --arg id "$question_id" --arg sql "$sql" '
+      ($sql | sub("^\\s+"; "") | sub("\\s+$"; "")) as $stripped
+      | any(.[]; .question_id == $id and .sql == $stripped)
+    ' "$dir/references.jsonl") == true ]]; then
     continue
   fi
   body=$(jq -n --arg sql "$sql" '{sql: $sql}')

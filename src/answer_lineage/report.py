@@ -19,9 +19,13 @@ The two scores, per agent, over its runs that did not fail:
 - **Answer right**: the run's answer is its last `answer` line. On a `cannot answer` question it
   is right when there is none, as the agent declined. Otherwise it is right when its text states
   every value of the question's one reference row: a number as the gate's number check matches
-  one (rounded to the digits the text shows, times 100 before a `%`, scaled by a scale word); any
-  other value by itself as a word, ignoring case, or, when the row has a `<column>_name` beside
-  it, by that name anywhere in the text, ignoring case.
+  one (rounded to the digits the text shows, times 100 before a `%`, scaled by a scale word), a
+  `<column>_percent` share only by a number written with `%` or `percent`; any other value by
+  itself as a whole word, as the data writes it (codes are upper case), or, when the row has a
+  `<column>_name` beside it, by that name anywhere in the text, ignoring case.
+
+`references.jsonl` can hold more than one line for a question, when a corrected reference query
+ran again into the same directory; the last one is the question's reference.
 
 Two answers made the same call when the part, the SQL, the columns and the tag of an assumption
 of their comparison are the same, the SQL compared with the two sides of each `=`, `<>` and `<=>`
@@ -52,6 +56,7 @@ from answer_lineage.prose import written_numbers
 Expected = Literal["ask", "flag", "cannot answer"]
 CANNOT_ANSWER = "cannot answer"
 NAME_SUFFIX = "_name"
+PERCENT_SUFFIX = "_percent"
 _NUMERIC_TEXT = re.compile(r"-?\d+(?:\.\d+)?")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 ANSWER_SENTENCES = 2
@@ -300,7 +305,8 @@ def unstated(text: str, row: Mapping[str, Any]) -> list[str]:
     """The values of a reference row that `text` does not state, as the row writes them.
 
     A `<column>_name` column is not a value of its own: it is the name `<column>`'s value may be
-    stated by instead.
+    stated by instead. A `<column>_percent` value is a share in percent, stated only by a number
+    written with `%` or `percent`.
     """
     written = written_numbers(text)
     folded = text.casefold()
@@ -310,7 +316,8 @@ def unstated(text: str, row: Mapping[str, Any]) -> list[str]:
             continue
         number = _number(value)
         if number is not None:
-            if not any(each.states(number) for each in written):
+            share = column.endswith(PERCENT_SUFFIX)
+            if not any(each.states(number) for each in written if each.percent or not share):
                 missing.append(str(value))
             continue
         if value is None:
@@ -318,7 +325,7 @@ def unstated(text: str, row: Mapping[str, Any]) -> list[str]:
             continue
         code = str(value)
         name = row.get(column + NAME_SUFFIX)
-        as_word = re.search(rf"(?<!\w){re.escape(code)}(?!\w)", text, re.IGNORECASE) is not None
+        as_word = re.search(rf"(?<!\w){re.escape(code)}(?!\w)", text) is not None
         by_name = isinstance(name, str) and name.strip() != "" and name.strip().casefold() in folded
         if not (as_word or by_name):
             missing.append(code)
