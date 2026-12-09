@@ -38,7 +38,8 @@
 #
 # A run fails when its agent exits with an error, when any of the gate's five tools was not
 # offered to the model, or when its events show a call to any other tool or another tool offered
-# (for Codex, one beyond the built-in tools in CODEX_BUILT_IN, which its config cannot turn off).
+# (for Codex, one beyond the built-in tools in CODEX_BUILT_IN, which its config cannot turn off;
+# a call to one of those passes, except apply_patch, which edits files).
 # It stays in runs.jsonl, as every launched run does; a later run of the same question by the same
 # agent takes its place in the report. The script exits 1 when any run failed.
 #
@@ -61,7 +62,8 @@ GATE_TOOLS='["search_glossary", "lookup", "ask", "run_query", "answer"]'
 
 # Codex offers these tools whatever its config says: its current models run with a tool that
 # executes JavaScript, with no file system or network, holding a few nested tools, and with a tool
-# that sends the user a message. None reaches the warehouse. A call to any of them still fails the
+# that sends the user a message. None reaches the warehouse, and the gate's tools are kept out of
+# the JavaScript tool, so a call to one passes; a call to apply_patch, which edits files, fails the
 # run.
 CODEX_BUILT_IN='["exec", "wait", "send_message_to_user_async", "apply_patch",
   "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "clock__curr_time"]'
@@ -99,11 +101,13 @@ check_claude() {
 # model made, nested calls included; the events carry the calls Codex reports as items.
 check_codex() {
   local from_events from_session
-  from_events=$(jq -rs --argjson gate "$GATE_TOOLS" '
-    [.[] | select(.type == "item.completed") | .item
+  from_events=$(jq -rs --argjson gate "$GATE_TOOLS" --argjson built_in "$CODEX_BUILT_IN" '
+    ($built_in - ["apply_patch"]) as $callable
+    | [.[] | select(.type == "item.completed") | .item
       | select(
           (.type == "agent_message" or .type == "reasoning" or .type == "error"
-           or (.type == "mcp_tool_call" and .server == "gate" and (.tool | IN($gate[]))))
+           or (.type == "mcp_tool_call" and .server == "gate" and (.tool | IN($gate[])))
+           or (.type == "mcp_tool_call" and (.tool | IN($callable[]))))
           | not)
       | if .type == "mcp_tool_call" then "\(.server).\(.tool)" else .type end]
     | unique | if length > 0 then "events show \(join(", "))" else empty end
@@ -119,7 +123,8 @@ check_codex() {
     | ($tools - $gate - $built_in) as $offered
     | ($gate - $tools) as $missing
     | ([.[] | select(.type == "response_item") | .payload
-        | select(.type | test("_call$")) | .name // .type] | unique - $gate) as $called
+        | select(.type | test("_call$")) | .name // .type] | unique - $gate
+        - ($built_in - ["apply_patch"])) as $called
     | ([.[] | select(.type == "event_msg" and .payload.type == "item_completed")
         | .payload.item.type // "unknown"] | unique
         - ["AgentMessage", "Reasoning", "UserMessage", "McpToolCall"]) as $items
