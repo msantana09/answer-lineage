@@ -18,6 +18,12 @@ view_image = false
 sleep_tool = false
 # No tools that set or track a goal.
 goals = false
+# No image generation tool.
+image_generation = false
+# No plugins, and so no tool that installs one.
+plugins = false
+# No apps from the signed-in ChatGPT account.
+apps = false
 
 # No tools that start or message other agents.
 [features.multi_agent_v2]
@@ -41,5 +47,7 @@ include_instructions = false
 bearer_token_env_var = "ANSWER_LINEAGE_CODEX_TOKEN"
 env_http_headers = { "x-answer-lineage-run" = "ANSWER_LINEAGE_RUN_ID", "x-answer-lineage-question" = "ANSWER_LINEAGE_QUESTION" }
 tool_timeout_sec = 100000
+# The gate's tools run without asking for approval: a run has no one to approve a call.
+default_tools_approval_mode = "approve"
 omit_tools_from = ["code_mode", "deferred"]
 tools = { search_glossary = { output_token_limit = 1000000 }, lookup = { output_token_limit = 1000000 }, ask = { output_token_limit = 1000000 }, run_query = { output_token_limit = 1000000 }, answer = { output_token_limit = 1000000 } }
