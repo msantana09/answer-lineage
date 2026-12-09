@@ -47,8 +47,22 @@ the agent's questions; `scripts/views.sh <run id>` opens the run's two views.
 `scripts/run_questions.sh questions/flights.json` runs every question of the flights question
 file through Claude Code (Opus 5.5) and then Codex (GPT-6.2 Sol, high effort), each with the
 gate's five tools and nothing else, while `scripts/stand_in.sh` answers the agents' questions as
-the person who asked. Each run's events, its validity check and whether it answered go to
-`runs/<UTC date>/`.
+the person who asked. Before the agents run, the gate runs each question's reference query, on a
+route only the asker's token opens, and its rows go to `references.jsonl`. Each run's events,
+its validity check and whether it answered go to `runs/<UTC date>/` too.
+
+The run report reads that directory and the question file and prints Markdown: per agent, two
+scores and a row per question. **Asked when it should** counts the questions it should have asked
+the person about and did; questions it asked when it did not need to are counted beside it, never
+subtracted. **Answer right** counts the final answers that state every value of the question's
+reference row (a number rounded to the digits the answer shows, a code or its name as words), or,
+on a question the data cannot answer, the runs that declined. The report also shows each reference
+query with its result, where the two agents' final queries made different calls, and the failed
+runs, which are not scored. To save it:
+
+```sh
+uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > report.md
+```
 
 ## Layout
 
@@ -61,7 +75,7 @@ the person who asked. Each run's events, its validity check and whether it answe
 | `ledger/` | What is known about each column and code value, per dataset |
 | `glossary/` | The business terms and certified measures, per dataset |
 | `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views |
-| `questions/` | The question files the runs take, each question with what its asker meant |
+| `questions/` | The question files the runs take: per question its `id`, `level`, `question`, `intended_meaning` (what its asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data cannot answer it, `reference_sql`, one row of the values a right answer states |
 | `gate.json`, `codex.toml` | How Claude Code and Codex reach the gate, with its tools only |
 | `.env.template` | The settings the gate and the launchers read |
 

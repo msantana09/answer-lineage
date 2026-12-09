@@ -260,13 +260,13 @@ def envelope(rows: Sequence[Mapping[str, Any]]) -> str:
     ISO 8601 and a decimal as its exact digits, both as JSON strings.
     """
     body = [
-        json.dumps(dict(row), ensure_ascii=False, default=_json_text).replace("<", "\\u003c")
+        json.dumps(dict(row), ensure_ascii=False, default=json_text).replace("<", "\\u003c")
         for row in rows
     ]
     return "\n".join([UNTRUSTED_OPEN, *body, UNTRUSTED_CLOSE])
 
 
-def _json_text(value: object) -> str:
+def json_text(value: object) -> str:
     """A result value that JSON has no type for, as text."""
     if isinstance(value, date):  # a datetime is a date too
         return value.isoformat()

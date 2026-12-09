@@ -6,8 +6,14 @@
 #
 # The question file is a JSON list of {"id", "question", "intended_meaning", ...}, as
 # questions/flights.json: each id letters, digits and `_`, appearing once; each question and
-# intended meaning a non-empty string. The run directory defaults to runs/<UTC date>/; a re-run
-# names the directory of the run it adds to.
+# intended meaning a non-empty string; a reference_sql, where there is one, a non-empty string.
+# The run directory defaults to runs/<UTC date>/; a re-run names the directory of the run it adds
+# to.
+#
+# Before any agent runs, each question's reference_sql runs once per run directory on the gate's
+# reference route, with the asker's token, and its rows go to references.jsonl; a question
+# already there is skipped on a re-run. A refused or failed reference query stops the script
+# before any agent runs.
 #
 # For the whole run, scripts/stand_in.sh answers the agents' questions as the person who asked,
 # from the same question file, writing its replies to stand_in.log in the run directory. It
@@ -23,6 +29,7 @@
 #                    appended to on each re-run; answered is whether the run called answer and
 #                    the gate recorded it, rather than refusing it or failing
 #   failed.jsonl     one {"run_id", "question_id", "agent", "reason"} per failed run
+#   references.jsonl one {"question_id", "sql", "rows"} per reference query, as the gate returns it
 #   events/          each run's events: <run id>.jsonl, and for Codex <run id>.session.jsonl, the
 #                    session file that lists every tool the model was offered and every call
 #   stand_in.log     the stand-in's replies, appended to on each re-run
@@ -35,8 +42,9 @@
 # agent takes its place in the report. The script exits 1 when any run failed.
 #
 # Reads ANSWER_LINEAGE_RECEIPTS_COMMAND from .env: a command that prints the gate's receipt log,
-# run once after the last question. The stand-in's token, ANSWER_LINEAGE_ASKER_TOKEN, is read
-# from .env.secrets before any run starts. The other settings it reads: agents.sh.
+# run once after the last question. The asker's token, ANSWER_LINEAGE_ASKER_TOKEN, which the
+# reference queries and the stand-in use, is read from .env.secrets before any run starts. The
+# other settings it reads: agents.sh.
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 || ! -f $1 ]]; then
@@ -150,10 +158,11 @@ if [[ $(jq '
     and all(.[]; type == "object"
       and (.id | type == "string" and test("^[A-Za-z0-9_]+$"))
       and (.question | type == "string" and test("\\S"))
-      and (.intended_meaning | type == "string" and test("\\S")))
+      and (.intended_meaning | type == "string" and test("\\S"))
+      and ((has("reference_sql") | not) or (.reference_sql | type == "string" and test("\\S"))))
     and (map(.id) | unique | length) == length
   ' <<<"$questions") != true ]]; then
-  fail "$questions_file is not a list of {\"id\", \"question\", \"intended_meaning\"} with distinct ids of letters, digits and _"
+  fail "$questions_file is not a list of {\"id\", \"question\", \"intended_meaning\"} with distinct ids of letters, digits and _, each reference_sql a non-empty string"
 fi
 
 receipts_command=$(setting "$agents_root/.env" ANSWER_LINEAGE_RECEIPTS_COMMAND)
@@ -161,11 +170,30 @@ gate_up
 codex_signed_in
 claude_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CLAUDE_TOKEN)
 codex_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_CODEX_TOKEN)
-setting "$agents_root/.env.secrets" ANSWER_LINEAGE_ASKER_TOKEN >/dev/null
+asker_token=$(setting "$agents_root/.env.secrets" ANSWER_LINEAGE_ASKER_TOKEN)
 
 dir=${2:-$agents_root/runs/$(date -u +%F)}
 mkdir -p "$dir/events"
-touch "$dir/runs.jsonl" "$dir/failed.jsonl"
+touch "$dir/runs.jsonl" "$dir/failed.jsonl" "$dir/references.jsonl"
+
+count=$(jq length <<<"$questions")
+references_url="http://$ANSWER_LINEAGE_GATE_HOST:$ANSWER_LINEAGE_GATE_PORT/references"
+for ((index = 0; index < count; index++)); do
+  question_id=$(jq -r ".[$index].id" <<<"$questions")
+  sql=$(jq -r ".[$index].reference_sql // empty" <<<"$questions")
+  if [[ -z $sql ]] || [[ $(jq -s --arg id "$question_id" 'any(.[]; .question_id == $id)' \
+    "$dir/references.jsonl") == true ]]; then
+    continue
+  fi
+  body=$(jq -n --arg sql "$sql" '{sql: $sql}')
+  # The asker's token goes in a header read from standard input, off the command line.
+  line=$(printf 'Authorization: Bearer %s\n' "$asker_token" |
+    curl -sS --fail-with-body -H @- -H 'Content-Type: application/json' --data-binary "$body" \
+      "$references_url/$question_id") ||
+    fail "the reference query of $question_id did not run: $line"
+  jq -c . <<<"$line" >>"$dir/references.jsonl"
+  echo "reference $question_id"
+done
 
 stand_in_pid=""
 receipts=""
@@ -186,7 +214,6 @@ trap 'exit 130' INT TERM
 stand_in_pid=$!
 
 failed=0
-count=$(jq length <<<"$questions")
 for ((index = 0; index < count; index++)); do
   question_id=$(jq -r ".[$index].id" <<<"$questions")
   question=$(jq -r ".[$index].question" <<<"$questions")

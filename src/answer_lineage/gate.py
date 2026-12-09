@@ -1,13 +1,20 @@
 """The gate: an MCP server over streamable HTTP that holds the only warehouse login.
 
-Agents get four tools. `search_glossary` returns the glossary entries that match the agent's
+Agents get five tools. `search_glossary` returns the glossary entries that match the agent's
 words. `lookup` returns what the ledger holds about a table, a column or a code value. `ask` puts
 a question with options to the asker and waits for the reply, which the asker sends on the
 `/questions` routes with their own token. `run_query` checks an agent's query, runs the fully
-qualified SQL the check regenerates, and returns the answer with its receipt. Every request
-carries a bearer token that names the agent, and every tool call a run id; each lookup, search
-and answered question, and each answered query with its rows and receipt, is appended to the
-receipt log.
+qualified SQL the check regenerates, and returns the answer with its receipt. `answer` runs the
+run's final query the same way and records it with the agent's written answer, its numbers
+checked against the result and its assumptions compared with the certified measure and the
+asker's replies. Every tool request carries a bearer token that names the agent, and every tool
+call a run id; each lookup, search and answered question, and each answered query and answer
+with its rows, is appended to the receipt log.
+
+The asker's token also opens a run's two views (`/runs/<run id>/asker` and `/reviewer`) and the
+reference route (`/references/<question id>`), which runs a question's reference query through
+the same check and warehouse path as `run_query` and logs it under run id
+`reference-<question id>`.
 
 Run as `python -m answer_lineage.gate` with `src` on the import path. It reads its settings from
 the environment (`.env.template` lists them), loads the flights schema, ledger and glossary from
@@ -59,6 +66,7 @@ from answer_lineage.receipt import (
     Receipt,
     build_receipt,
     envelope,
+    json_text,
     render_text,
 )
 from answer_lineage.views import RunNotAnswered, asker_view, reviewer_view
@@ -71,6 +79,8 @@ QUESTION_HEADER = "x-answer-lineage-question"
 """The question the run answers, percent-encoded, as its launcher was given it."""
 RECEIPT_LOG = "receipts.jsonl"
 AGENTS = ("claude", "codex")
+ASKER = "asker"
+"""Who the receipt log names on the lines the asker's routes write."""
 
 
 class SettingsError(Exception):
@@ -507,6 +517,26 @@ class Gate:
         )
         return FinalAnswer(answer=rows, row_count=len(records))
 
+    def reference(self, question_id: str, sql: str) -> str:
+        """Check and run a question's reference query as `run_query` does; raise `ToolError` when
+        it is refused or fails. The query and its rows are appended to the receipt log under run
+        id `reference-<question id>`. Returns `{"question_id", "sql", "rows"}` as one JSON line, a
+        date written in ISO 8601 and a decimal as its exact digits, both as JSON strings."""
+        records = self._run(self._checked(sql))
+        self._record(
+            "reference",
+            ASKER,
+            f"reference-{question_id}",
+            {
+                "question_id": question_id,
+                "sql": sql.strip(),
+                "row_count": len(records),
+                "answer": envelope(records),
+            },
+        )
+        line = {"question_id": question_id, "sql": sql.strip(), "rows": records}
+        return json.dumps(line, ensure_ascii=False, default=json_text) + "\n"
+
     def run_lines(self, run_id: str) -> list[dict[str, Any]]:
         """The receipt log's lines for one run, in the order they were written."""
         if not self.receipt_log.exists():
@@ -639,8 +669,9 @@ class AgentTokens:
 
 
 def gate_app(settings: Settings, gate: Gate) -> Starlette:
-    """The gate's ASGI app: the four tools at /mcp behind the agents' token check, and the asker's
-    `/questions` routes behind the asker's token, all behind the Host check.
+    """The gate's ASGI app: the five tools at /mcp behind the agents' token check, and the asker's
+    routes (`/questions`, the views at `/runs/{run id}/{view}` and `/references/{question id}`)
+    behind the asker's token, all behind the Host check.
 
     A request whose Host header is not the gate host, alone or with a port, gets 421
     (`HostCheck`), before its token is read. A request without an agent's token gets 401. A tool
@@ -813,6 +844,7 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
             Route("/questions", asker.waiting, methods=["GET"]),
             Route("/questions/{question_id}", asker.answer, methods=["POST"]),
             Route("/runs/{run_id}/{view}", asker.view, methods=["GET"]),
+            Route("/references/{question_id}", asker.reference, methods=["POST"]),
         ]
     )
     app.add_middleware(HostCheck, host=host)
@@ -823,8 +855,10 @@ class AskerRoutes:
     """The asker's routes: `GET /questions` lists the waiting questions, oldest first;
     `POST /questions/{id}` replies to one with `{"option": n}` (counted from 1) or
     `{"words": "..."}`; `GET /runs/{run id}/asker` and `/runs/{run id}/reviewer` are a run's two
-    views, from its last answer. All need the asker's token; an agent's token is turned away, so
-    no agent answers its own question or reads a view."""
+    views, from its last answer; `POST /references/{question id}` with `{"sql": "..."}` runs that
+    question's reference query and returns `{"question_id", "sql", "rows"}` as one JSON line. All
+    need the asker's token; an agent's token is turned away, so no agent answers its own
+    question, reads a view or runs a reference."""
 
     def __init__(self, gate: Gate, token: str) -> None:
         self.gate = gate
@@ -843,6 +877,22 @@ class AskerRoutes:
         except RunNotAnswered as error:
             return PlainTextResponse(str(error), status_code=404)
         return HTMLResponse(page)
+
+    async def reference(self, request: Request) -> Response:
+        if not self._is_asker(request):
+            return PlainTextResponse("the asker's token is required", status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            return PlainTextResponse("the body is not JSON", status_code=400)
+        if not isinstance(body, dict) or set(body) != {"sql"} or not isinstance(body["sql"], str):
+            return PlainTextResponse('send {"sql": "..."}', status_code=400)
+        question_id, sql = request.path_params["question_id"], body["sql"]
+        try:
+            line = await anyio.to_thread.run_sync(self.gate.reference, question_id, sql)
+        except ToolError as error:
+            return PlainTextResponse(str(error), status_code=400)
+        return Response(line, media_type="application/json")
 
     def _is_asker(self, request: Request) -> bool:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")

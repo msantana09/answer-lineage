@@ -12,6 +12,7 @@ Everything else about the text (its verdict, its wording) is not checked.
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -71,6 +72,36 @@ def check_prose(
         "final query": _plain_numbers(query),
     }
     checked = []
+    for written in written_numbers(text):
+        matched = any(written.states(value) for value in values)
+        also_in: tuple[Source, ...] = ()
+        if not matched:
+            also_in = tuple(name for name, seen in elsewhere.items() if written.number in seen)
+        checked.append(ProseNumber(written=written.written, matched=matched, also_in=also_in))
+    return tuple(checked)
+
+
+@dataclass(frozen=True)
+class WrittenNumber:
+    """A number as a text writes it, scaled by its scale word."""
+
+    written: str
+    """The number with its `%` or scale word."""
+    number: Decimal
+    shown: int
+    """How many digits it shows after the point; negative for a scale word's zeros."""
+    percent: bool
+
+    def states(self, value: Decimal) -> bool:
+        """Whether `value`, rounded to the digits shown, is this number; before a `%` sign,
+        `value` times 100 is too."""
+        candidates = (value, value * 100) if self.percent else (value,)
+        return any(_rounds_to(candidate, self.number, self.shown) for candidate in candidates)
+
+
+def written_numbers(text: str) -> list[WrittenNumber]:
+    """The numbers a text writes, in order, years and calendar dates left out."""
+    found = []
     for match in _NUMBER.finditer(_DATES.sub(" ", text)):
         number = _decimal(match["number"])
         percent = match["percent"] is not None
@@ -81,13 +112,8 @@ def check_prose(
         if scale is not None:
             places = _SCALES[scale.lower()]
             number, shown = number.scaleb(places), shown - places
-        candidates = [value * 100 for value in values] + values if percent else values
-        matched = any(_rounds_to(value, number, shown) for value in candidates)
-        also_in: tuple[Source, ...] = ()
-        if not matched:
-            also_in = tuple(name for name, seen in elsewhere.items() if number in seen)
-        checked.append(ProseNumber(written=match[0].strip(), matched=matched, also_in=also_in))
-    return tuple(checked)
+        found.append(WrittenNumber(match[0].strip(), number, shown, percent))
+    return found
 
 
 def _numbers_in_row(row: Mapping[str, Any]) -> list[Decimal]:

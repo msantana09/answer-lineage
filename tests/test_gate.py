@@ -3,6 +3,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -437,6 +438,45 @@ async def test_only_the_asker_replies_and_only_with_one_of_the_options_or_words(
     (answer,) = answers
     assert structured(answer) == {"option": 1, "words": "June to August"}
     assert [line["kind"] for line in log_lines(tmp_path)] == ["ask"]
+
+
+@pytest.mark.anyio
+async def test_only_the_asker_runs_a_reference_query_which_is_checked_run_and_logged(
+    tmp_path: Path,
+):
+    class Rate(RecordingEngine):
+        def run(self, sql: str) -> Result:
+            self.statements.append(sql)
+            return Result(columns=("on_time_percent",), rows=((Decimal("78.1234"),),))
+
+    engine = Rate()
+    async with (
+        serving(engine, tmp_path) as url,
+        asker(url) as http,
+        asker(url, CLAUDE) as agent_as_asker,
+        httpx2.AsyncClient(base_url=url.removesuffix("/mcp")) as anyone,
+    ):
+        body = {"sql": f" {ON_TIME_SQL} "}
+        turned_away = [
+            (await anyone.post("/references/E1", json=body)).status_code,
+            (await agent_as_asker.post("/references/E1", json=body)).status_code,
+        ]
+        refused = await http.post("/references/E1", json={"sql": "DELETE FROM flights"})
+        ran = await http.post("/references/E1", json=body)
+
+    assert turned_away == [401, 401]
+    assert refused.status_code == 400 and "refused: only a SELECT is allowed" in refused.text
+    assert ran.status_code == 200
+    assert json.loads(ran.text) == {
+        "question_id": "E1",
+        "sql": ON_TIME_SQL,
+        "rows": [{"on_time_percent": "78.1234"}],
+    }
+    (statement,) = engine.statements
+    assert "workspace.flights.flights" in statement
+    (line,) = log_lines(tmp_path)
+    assert (line["kind"], line["agent"], line["run_id"]) == ("reference", "asker", "reference-E1")
+    assert (line["question_id"], line["sql"], line["row_count"]) == ("E1", ON_TIME_SQL, 1)
 
 
 @pytest.mark.anyio
