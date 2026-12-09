@@ -44,6 +44,22 @@ def test_a_number_off_by_more_than_its_last_digit_is_flagged() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("text", "value", "matched"),
+    [
+        ("Only 1 was on time.", Decimal("0.78"), False),
+        ("0 delays.", Decimal("0.12"), False),
+        ("5 causes.", Decimal("5.3"), True),
+        ("0.1 of them.", Decimal("0.12"), True),
+        ("0 delays.", Decimal("0"), True),
+    ],
+)
+def test_a_whole_number_does_not_match_a_value_below_its_last_digit(
+    text: str, value: Decimal, matched: bool
+) -> None:
+    assert [found for _, found, _ in checked(text, [{"value": value}])] == [matched]
+
+
 def test_years_and_calendar_dates_are_not_checked() -> None:
     text = "From June 1 to 8/31/2026, in summer 2026 (2026-06-01 on), 78% were on time."
     assert checked(text, [{"on_time": Decimal("0.78")}]) == [("78%", True, ())]

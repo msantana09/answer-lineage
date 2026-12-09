@@ -4,7 +4,9 @@ Every number in the text is checked except years and calendar dates. A number ma
 result value, rounded to the digits the text shows, equals it; before a `%` sign or the word
 `percent`, the value times 100 matches too, so `70.3%` matches 0.7034 as well as 70.3. A number
 followed by `thousand`, `million` or `billion` is scaled first, and its shown digits are scaled
-with it, so `13.6 million` matches 13,594,671. A number that matches no result value is
+with it, so `13.6 million` matches 13,594,671. Rounding applies only to a value with a
+significant digit at or above the last digit shown; a smaller value matches only when equal, so
+`1` does not match 0.78 nor `0` match 0.12. A number that matches no result value is
 flagged; when the same number also appears in the question, the asker's replies or the final
 query, the flag says where, so a reviewer can tell a quoted figure from an invented one.
 Everything else about the text (its verdict, its wording) is not checked.
@@ -147,5 +149,9 @@ def _shown_places(written: str) -> int:
 
 
 def _rounds_to(value: Decimal, number: Decimal, places: int) -> bool:
-    """Whether `value` is within half a unit of the last shown digit of `number`."""
+    """Whether `value` is within half a unit of the last shown digit of `number`, when `value`
+    has a significant digit at or above that digit; a smaller value only when it equals
+    `number`, so `1` does not state 0.78 nor `0` state 0.12."""
+    if abs(value) < Decimal(1).scaleb(-places):
+        return value == number
     return abs(value - number) <= Decimal(5).scaleb(-places - 1)
