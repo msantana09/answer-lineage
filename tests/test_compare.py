@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from answer_lineage.compare import Answered, Citation, Comparison, compare
 from answer_lineage.glossary import load_glossary
 from answer_lineage.ledger import load_ledger, load_schema
@@ -109,6 +111,28 @@ def test_a_cited_reply_that_does_not_hold_the_query_s_values_is_flagged() -> Non
         "The agent cites the asker for this, but not every value it compares with is in the "
         "reply 'June to August'.",
     )
+
+
+@pytest.mark.parametrize(
+    ("condition", "column", "confirmed"),
+    [
+        ("FlightDate >= '2026-06-01' AND FlightDate < '2026-09-01'", "FlightDate", True),
+        ("'2026-05-31' < FlightDate AND FlightDate <= '2026-08-31'", "FlightDate", True),
+        ("Month > 5 AND Month < 9", "Month", True),
+        ("FlightDate >= '2026-06-01' AND FlightDate < '2026-09-02'", "FlightDate", False),
+        ("FlightDate >= '2026-06-01' AND FlightDate <= '2026-09-01'", "FlightDate", False),
+        ("Month >= 6 AND Month <= 9", "Month", False),
+    ],
+)
+def test_a_strict_bound_is_read_as_the_last_value_it_lets_in(
+    condition: str, column: str, confirmed: bool
+) -> None:
+    sql = f"SELECT {ON_TIME} FROM flights WHERE {condition}"
+    citations = (Citation(question_id="q1", columns=(column,)),)
+    periods = [a for a in compared(sql, citations=citations).assumptions if a.part == "period"]
+
+    assert len(periods) == 2
+    assert all(period.tag == "you said" for period in periods) is confirmed
 
 
 def test_a_named_measure_code_cannot_read_is_flagged_for_a_check_by_hand() -> None:

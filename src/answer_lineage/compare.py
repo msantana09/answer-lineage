@@ -5,7 +5,8 @@ Each assumption gets one tag:
 
 - `certified`: it is the certified measure's stored calculation, term for term.
 - `you said`: the agent cites the asker's reply for the columns it rests on, and every value it
-  compares with (a date, a number, a code) is found in that reply.
+  compares with (a date, a number, a code) is found in that reply; a strict bound counts as the
+  last value it lets in, so `FlightDate < '2026-09-01'` is August 31.
 - `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
 - `agent's choice`: nothing certified or cited backs it.
 
@@ -21,6 +22,7 @@ hand.
 """
 
 import calendar
+import datetime
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -497,19 +499,38 @@ def _confirmed(expression: exp.Expr, reply: str) -> bool:
     if not literals:
         return False
     for literal in literals:
-        value = literal.this
+        value, step = literal.this, _strict_step(literal)
         if id(literal) in month_values and value.isdigit() and 1 <= int(value) <= 12:
-            if int(value) not in _months_named(words):
+            if int(value) + step not in _months_named(words):
                 return False
         elif literal.is_string and (date := _iso_date(value)) is not None:
-            if not _date_in(date, words, years):
+            if not _date_in(_shifted(date, step), words, years):
                 return False
         elif literal.is_string:
             if value.lower() not in words:
                 return False
-        elif not re.search(rf"(?<![\d.]){re.escape(value)}(?![\d])", words):
-            return False
+        else:
+            if step and value.isdigit():
+                value = str(int(value) + step)
+            if not re.search(rf"(?<![\d.]){re.escape(value)}(?![\d])", words):
+                return False
     return True
+
+
+def _strict_step(literal: exp.Literal) -> int:
+    """How far a strict bound sits from the last value it lets in: `x < 9` lets in 8 (-1),
+    `x > 5` and `5 < x` let in 6 (+1); 0 for any other comparison."""
+    parent = literal.parent
+    if isinstance(parent, exp.LT):
+        return -1 if parent.expression is literal else 1
+    if isinstance(parent, exp.GT):
+        return 1 if parent.expression is literal else -1
+    return 0
+
+
+def _shifted(date: tuple[int, int, int], days: int) -> tuple[int, int, int]:
+    moved = datetime.date(*date) + datetime.timedelta(days=days)
+    return moved.year, moved.month, moved.day
 
 
 _MONTH = "|".join(name for name in _MONTH_NAMES if name)
