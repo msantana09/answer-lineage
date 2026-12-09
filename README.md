@@ -24,7 +24,8 @@ person asking said, and which the agent chose on its own.
   text and never by a model, and tags each one certified, "you said" (confirmed against the
   asker's reply) or the agent's choice. A difference from the certified calculation is flagged.
 - **The number check** flags every number in the agent's written answer that is not in the final
-  query's result.
+  query's result. One taken from the certified measure's definition or the final query (the 15 of
+  "less than 15 minutes") is noted instead.
 - **Two views** come from the gate's log: the asker's (the answer and what it assumes) and the
   reviewer's (the same, plus the flags, the final query and every search, question and query the
   agent made).

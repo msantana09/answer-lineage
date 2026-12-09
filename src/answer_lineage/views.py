@@ -16,6 +16,7 @@ from html import escape
 from typing import Any
 
 from answer_lineage.glossary import Glossary
+from answer_lineage.prose import NOTED
 from answer_lineage.receipt import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 
 _TAG_WORDS = {
@@ -85,7 +86,7 @@ def reviewer_view(lines: Sequence[Mapping[str, Any]], glossary: Glossary) -> str
         f"The written answer says {number['written']}, which is not in the result"
         + (f" (it appears in the {', '.join(number['also_in'])})" if number["also_in"] else "")
         for number in answer["prose"]
-        if not number["matched"]
+        if _flagged(number)
     ]
     earlier = [line for line in lines if line["kind"] == "answer" and line is not answer]
     body = [
@@ -105,6 +106,12 @@ def reviewer_view(lines: Sequence[Mapping[str, Any]], glossary: Glossary) -> str
     return _page("Reviewer view", body)
 
 
+def _flagged(number: Mapping[str, Any]) -> bool:
+    """Whether a written number is flagged: in no result value, the measure's definition nor the
+    final query."""
+    return not number["matched"] and not NOTED.intersection(number["also_in"])
+
+
 def _last_answer(lines: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     answers = [line for line in lines if line["kind"] == "answer"]
     if not answers:
@@ -115,17 +122,28 @@ def _last_answer(lines: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
 def _answer_parts(
     answer: Mapping[str, Any], lines: Sequence[Mapping[str, Any]], glossary: Glossary
 ) -> list[str]:
-    unmatched = [number["written"] for number in answer["prose"] if not number["matched"]]
-    checked = len(answer["prose"])
+    prose = answer["prose"]
+    flagged = [number["written"] for number in prose if _flagged(number)]
+    noted = [
+        f"{number['written']} ({', '.join(s for s in number['also_in'] if s in NOTED)})"
+        for number in prose
+        if not number["matched"] and not _flagged(number)
+    ]
+    checked = len(prose)
+    matched = sum(1 for number in prose if number["matched"])
     if not checked:
         numbers = "It writes no number to check."
-    elif unmatched:
-        numbers = (
-            f'<span class="flag">Not in the result: {escape(", ".join(unmatched))}.</span> '
-            f"{checked - len(unmatched)} of {checked} numbers match it."
-        )
-    else:
+    elif matched == checked:
         numbers = f'<span class="ok">Every number in it ({checked}) is in the result.</span>'
+    else:
+        numbers = ""
+        if flagged:
+            numbers += (
+                f'<span class="flag">Not in the result: {escape(", ".join(flagged))}.</span> '
+            )
+        if noted:
+            numbers += f"From the definition or query, not the result: {escape(', '.join(noted))}. "
+        numbers += f"{matched} of {checked} numbers match it."
     parts = [
         "<h2>The agent's answer</h2>",
         f'<div class="answer">{escape(answer["text"])}</div>',

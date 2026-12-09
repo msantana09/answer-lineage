@@ -9,10 +9,13 @@ QUERY = (
     "SELECT AVG(CASE WHEN ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0 THEN 1 ELSE 0 END) "
     "AS on_time FROM flights WHERE FlightDate BETWEEN '2026-06-01' AND '2026-08-31'"
 )
+DEFINITION = (
+    "The share that reached the gate less than 15 minutes after the scheduled arrival time."
+)
 
 
 def checked(text: str, rows: list[dict[str, object]]) -> list[tuple[str, bool, tuple[str, ...]]]:
-    numbers = check_prose(text, rows, QUESTION, ["June to August"], QUERY)
+    numbers = check_prose(text, rows, QUESTION, ["June to August"], DEFINITION, QUERY)
     return [(number.written, number.matched, number.also_in) for number in numbers]
 
 

@@ -706,7 +706,7 @@ async def test_an_answer_runs_its_query_and_is_compared_checked_and_viewable(tmp
         question_id = await ask_summer(client, http)
         arguments = {
             "sql": ON_TIME_SQL,
-            "text": "No: about 12 of them, not 70%.",
+            "text": "No: about 12 of them, not 70%, taking under 15 minutes late as ArrDel15 = 0.",
             "measure": "on-time rate",
             "based_on": [{"question_id": question_id, "columns": ["FlightDate"]}],
         }
@@ -725,10 +725,15 @@ async def test_an_answer_runs_its_query_and_is_compared_checked_and_viewable(tmp
     assert [(n["written"], n["matched"], n["also_in"]) for n in line["prose"]] == [
         ("12", True, []),
         ("70%", False, ["question"]),
+        ("15", False, ["measure definition"]),
+        ("0", False, ["final query"]),
     ]
     assert page.status_code == 200 and "You said" in page.text and "Certified" in page.text
     assert "Glossary search" not in page.text
+    assert "15 (measure definition), 0 (final query)" in page.text
     assert "The written answer says 70%, which is not in the result" in review.text
+    assert "says 15" not in review.text and "says 0" not in review.text
+    assert "· 1 flag<" in review.text
     assert "Asked “By summer" in review.text
     assert (refused.status_code, missing.status_code) == (401, 404)
 

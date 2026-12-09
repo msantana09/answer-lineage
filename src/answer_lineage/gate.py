@@ -510,9 +510,14 @@ class Gate:
                 raise ToolError(f"refused: the query does not read {', '.join(unread)}")
         records = self._run(tree)
         rows = envelope(records)
-        prose = check_prose(text, records, question, [asked.reply for asked in answered], sql)
         comparison = compare(
             sql, self.schema, self.profile, self.glossary, measure, based_on, answered
+        )
+        definition = next(
+            (m.definition for m in self.glossary.measures if m.name == comparison.measure), ""
+        )
+        prose = check_prose(
+            text, records, question, [asked.reply for asked in answered], definition, sql
         )
         self._record(
             "answer",
