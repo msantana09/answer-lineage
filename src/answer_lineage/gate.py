@@ -14,7 +14,9 @@ with its rows, is appended to the receipt log.
 The asker's token also opens a run's two views (`/runs/<run id>/asker` and `/reviewer`) and the
 reference route (`/references/<question id>`), which runs a question's reference query through
 the same check and warehouse path as `run_query` and logs it under run id
-`reference-<question id>`.
+`reference-<question id>`. It also opens the browser pages (`app.py`): a person signs in once
+with it, asks a question, follows the run and replies to the agent's questions there, while
+scripts/serve_ui_runs.sh, beside the agents, takes each question and runs its agent.
 
 Run as `python -m answer_lineage.gate` with `src` on the import path. It reads its settings from
 the environment (`.env.template` lists them), loads the flights schema, ledger and glossary from
@@ -55,6 +57,7 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from answer_lineage.app import Ui
 from answer_lineage.asking import Questions, Reply, ReplyRefused
 from answer_lineage.calls import Refused, Schema, check_statement, executed_sql
 from answer_lineage.compare import Answered, Citation, compare
@@ -69,6 +72,7 @@ from answer_lineage.receipt import (
     json_text,
     render_text,
 )
+from answer_lineage.submissions import SUBMISSIONS_LOG, Submissions
 from answer_lineage.views import RunNotAnswered, asker_view, reviewer_view
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -401,6 +405,8 @@ class Gate:
         self.questions = Questions()
         self.answered: dict[str, list[Answered]] = {}
         """The questions the asker answered, by run."""
+        self.submissions = Submissions(receipts_dir / SUBMISSIONS_LOG)
+        """The questions asked in the browser, kept beside the receipt log."""
 
     async def ask(
         self, question: str, options: tuple[str, ...], agent: str, run_id: str
@@ -703,7 +709,8 @@ class AgentTokens:
 def gate_app(settings: Settings, gate: Gate) -> Starlette:
     """The gate's ASGI app: the five tools at /mcp behind the agents' token check, and the asker's
     routes (`/questions`, the views at `/runs/{run id}/{view}` and `/references/{question id}`)
-    behind the asker's token, all behind the Host check.
+    and the browser pages with the runner's routes (`app.py`) behind the asker's token, all behind
+    the Host check.
 
     A request whose Host header is not the gate host, alone or with a port, gets 421
     (`HostCheck`), before its token is read. A request without an agent's token gets 401. A tool
@@ -883,6 +890,7 @@ def gate_app(settings: Settings, gate: Gate) -> Starlette:
             Route("/questions/{question_id}", asker.answer, methods=["POST"]),
             Route("/runs/{run_id}/{view}", asker.view, methods=["GET"]),
             Route("/references/{question_id}", asker.reference, methods=["POST"]),
+            *Ui(gate, asker).routes(),
         ]
     )
     app.add_middleware(HostCheck, host=host)
@@ -895,8 +903,12 @@ class AskerRoutes:
     `{"words": "..."}`; `GET /runs/{run id}/asker` and `/runs/{run id}/reviewer` are a run's two
     views, from its last answer; `POST /references/{question id}` with `{"sql": "..."}` runs that
     question's reference query and returns `{"question_id", "sql", "rows"}` as one JSON line. All
-    need the asker's token; an agent's token is turned away, so no agent answers its own
-    question, reads a view or runs a reference."""
+    need the asker's token, as a bearer header or in the cookie the browser pages' sign-in sets
+    (`app.py`), which also owe their check to `is_asker`; an agent's token is turned away, so no
+    agent answers its own question, reads a view or runs a reference."""
+
+    cookie = "answer_lineage_asker"
+    """The cookie the browser pages' sign-in keeps the asker's token in."""
 
     def __init__(self, gate: Gate, token: str) -> None:
         self.gate = gate
@@ -904,7 +916,7 @@ class AskerRoutes:
         self.token = token
 
     async def view(self, request: Request) -> Response:
-        if not self._is_asker(request):
+        if not self.is_asker(request):
             return PlainTextResponse("the asker's token is required", status_code=401)
         render = {"asker": asker_view, "reviewer": reviewer_view}.get(request.path_params["view"])
         if render is None:
@@ -917,7 +929,7 @@ class AskerRoutes:
         return HTMLResponse(page)
 
     async def reference(self, request: Request) -> Response:
-        if not self._is_asker(request):
+        if not self.is_asker(request):
             return PlainTextResponse("the asker's token is required", status_code=401)
         try:
             body = await request.json()
@@ -932,20 +944,33 @@ class AskerRoutes:
             return PlainTextResponse(str(error), status_code=400)
         return Response(line, media_type="application/json")
 
-    def _is_asker(self, request: Request) -> bool:
+    def is_token(self, presented: str) -> bool:
+        """Whether `presented` is the asker's token, compared in constant time."""
+        return hmac.compare_digest(presented.encode(), self.token.encode())
+
+    def is_asker(self, request: Request) -> bool:
+        """Whether the request carries the asker's token as a bearer header, or in the sign-in
+        cookie the browser pages set. A request other than GET or HEAD that holds only the cookie
+        must come from a page of the gate's own origin: SameSite does not tell one port of
+        127.0.0.1 from another, so a page served on another port could otherwise post with it."""
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(
-            token.encode(), self.token.encode()
-        )
+        if scheme.lower() == "bearer" and self.is_token(token):
+            return True
+        cookie = request.cookies.get(self.cookie)
+        if cookie is None or not self.is_token(cookie):
+            return False
+        if request.method in ("GET", "HEAD"):
+            return True
+        return request.headers.get("origin") == f"http://{request.headers.get('host')}"
 
     async def waiting(self, request: Request) -> Response:
-        if not self._is_asker(request):
+        if not self.is_asker(request):
             return PlainTextResponse("the asker's token is required", status_code=401)
         waiting = [question.model_dump(mode="json") for question in self.questions.waiting()]
         return JSONResponse(waiting)
 
     async def answer(self, request: Request) -> Response:
-        if not self._is_asker(request):
+        if not self.is_asker(request):
             return PlainTextResponse("the asker's token is required", status_code=401)
         try:
             body = await request.json()

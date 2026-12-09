@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from answer_lineage.calls import Schema
 from answer_lineage.gate import (
     QUESTION_HEADER,
     RUN_HEADER,
+    AskerRoutes,
     DatabricksEngine,
     Gate,
     Result,
@@ -32,6 +34,7 @@ from answer_lineage.gate import (
 from answer_lineage.glossary import load_glossary
 from answer_lineage.ledger import Facts, Ledger, Row, load_ledger, load_schema
 from answer_lineage.receipt import NOTHING_ON_RECORD, UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+from answer_lineage.submissions import RESTARTED
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -827,3 +830,191 @@ async def test_a_result_with_two_columns_of_one_name_is_refused(tmp_path: Path):
         result = await client.call_tool("run_query", {"sql": BY_YEAR, "question": "by year"})
 
     assert result.is_error and "more than one column named n" in text(result)
+
+
+# The browser pages and the runner's routes
+
+
+@asynccontextmanager
+async def browser(
+    url: str, token: str | None = ASKER, origin: str | None = None
+) -> AsyncIterator[httpx2.AsyncClient]:
+    """An HTTP client as a browser on the gate's pages: holding `token` in the sign-in cookie, if
+    any, and sending the gate's own origin, or `origin`, as a browser does on a POST."""
+    base = url.removesuffix("/mcp")
+    cookies = {} if token is None else {AskerRoutes.cookie: token}
+    headers = {"Origin": origin or base}
+    async with httpx2.AsyncClient(
+        base_url=base, cookies=cookies, headers=headers, timeout=30
+    ) as http:
+        yield http
+
+
+def run_of(submitted: httpx2.Response) -> str:
+    """The run id a question's submission redirected to."""
+    assert submitted.status_code == 303
+    return submitted.headers["location"].removeprefix("/runs/")
+
+
+async def state(http: httpx2.AsyncClient, run_id: str) -> dict[str, Any]:
+    return (await http.get(f"/api/runs/{run_id}")).json()
+
+
+@pytest.mark.anyio
+async def test_signing_in_sets_the_cookie_that_opens_the_pages_and_signing_out_clears_it(
+    tmp_path: Path,
+):
+    async with serving(RecordingEngine(), tmp_path) as url, browser(url, None) as http:
+        wrong = await http.post("/sign-in", data={"key": CLAUDE})
+        signed_in = await http.post("/sign-in", data={"key": ASKER})
+        home = await http.get("/")
+        signed_out = await http.post("/sign-out")
+        after = await http.get("/")
+
+    assert wrong.status_code == 401 and "set-cookie" not in wrong.headers
+    assert (signed_in.status_code, signed_in.headers["location"]) == (303, "/")
+    name, *attributes = signed_in.headers["set-cookie"].split("; ")
+    assert name == f"{AskerRoutes.cookie}={ASKER}"
+    assert {"httponly", "path=/", "samesite=strict"} <= {a.lower() for a in attributes}
+    assert home.status_code == 200 and "Ask about US flights" in home.text
+    assert ASKER not in home.text
+    assert signed_out.headers["location"] == "/sign-in"
+    assert (after.status_code, after.headers["location"]) == (303, "/sign-in")
+
+
+@pytest.mark.anyio
+async def test_the_pages_and_the_runners_routes_turn_away_all_but_the_asker(tmp_path: Path):
+    requests = [
+        ("GET", "/", None),
+        ("POST", "/runs", {"question": E1, "agent": "claude"}),
+        ("GET", "/runs/run-1", None),
+        ("GET", "/api/runs/run-1", None),
+        ("POST", "/runner/claim", None),
+        ("POST", "/runner/run-1/done", None),
+    ]
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url, None) as anyone,
+        browser(url, CLAUDE) as agent_cookie,
+        asker(url, CODEX) as agent_bearer,
+        browser(url, origin="http://127.0.0.1:1") as other_origin,
+    ):
+        turned_away = {}
+        for name, client in [
+            ("anyone", anyone),
+            ("agent cookie", agent_cookie),
+            ("agent bearer", agent_bearer),
+        ]:
+            for method, path, form in requests:
+                response = await client.request(method, path, data=form)
+                turned_away[name, path] = response.status_code, response.headers.get("location")
+        posted = await other_origin.post("/runs", data={"question": E1, "agent": "claude"})
+
+    pages = {"/", "/runs", "/runs/run-1"}
+    assert turned_away == {
+        (name, path): (303, "/sign-in") if path in pages else (401, None)
+        for name in ("anyone", "agent cookie", "agent bearer")
+        for _, path, _ in requests
+    }
+    assert (posted.status_code, posted.headers["location"]) == (303, "/sign-in")
+    assert not (tmp_path / "submissions.jsonl").exists()
+
+
+@pytest.mark.anyio
+async def test_a_question_asked_in_the_browser_is_claimed_run_and_ends_answered_or_failed(
+    tmp_path: Path,
+):
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        run_id = run_of(await http.post("/runs", data={"question": E1, "agent": "codex"}))
+        failing_form = {"question": "How many?", "agent": "claude"}
+        failing = run_of(await http.post("/runs", data=failing_form))
+        queued = (await state(http, run_id))["status"]
+        claimed = (await runner.post("/runner/claim")).json()
+        second = (await runner.post("/runner/claim")).json()
+        none_left = await runner.post("/runner/claim")
+        working = (await state(http, run_id))["status"]
+        async with agent(url, CODEX, run_id=run_id) as client:
+            arguments = {"sql": ON_TIME_SQL, "text": "12", "measure": "On-time rate"}
+            structured(await client.call_tool("answer", arguments))
+        answered_but_running = (await state(http, run_id))["status"]
+        await runner.post(f"/runner/{run_id}/done", json={"exit": 0})
+        await runner.post(f"/runner/{failing}/done", json={"exit": 1})
+        again = await runner.post(f"/runner/{run_id}/done", json={"exit": 0})
+        answered = await state(http, run_id)
+        failed = await state(http, failing)
+        page = await http.get(f"/runs/{run_id}")
+
+    assert re.fullmatch(r"\d{8}T\d{6}Z-ui\.[0-9a-f]{12}-codex", run_id)
+    assert claimed == {"run_id": run_id, "question": E1, "agent": "codex"}
+    assert second["run_id"] == failing and none_left.status_code == 204
+    assert [queued, working, answered_but_running] == ["queued", "working", "working"]
+    assert (answered["status"], answered["reason"]) == ("answered", None)
+    assert "Wrote the answer" in answered["trail"]
+    assert (failed["status"], failed["reason"]) == ("failed", "Claude exited with status 1")
+    assert again.status_code == 409
+    assert f'src="/runs/{run_id}/asker"' in page.text
+    assert f'href="/runs/{run_id}/reviewer"' in page.text
+
+
+@pytest.mark.anyio
+async def test_a_reply_sent_from_the_run_page_reaches_the_agent_waiting_on_it(tmp_path: Path):
+    answers: list[CallToolResult] = []
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        run_id = run_of(await http.post("/runs", data={"question": E1, "agent": "claude"}))
+        await runner.post("/runner/claim")
+        async with agent(url, CLAUDE, run_id=run_id) as client:
+
+            async def ask() -> None:
+                answers.append(await client.call_tool("ask", SUMMER))
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(ask)
+                with anyio.fail_after(10):
+                    while (waiting := await state(http, run_id))["status"] != "waiting":
+                        await anyio.sleep(0.01)
+                page = await http.get(f"/runs/{run_id}")
+                sent = await http.post(f"/questions/{waiting['waiting']}", json={"option": 2})
+                assert sent.status_code == 200
+                assert SUMMER["question"] in page.text
+                assert 'data-option="2">Memorial Day' in page.text
+        after = await state(http, run_id)
+
+    (answer,) = answers
+    assert structured(answer)["words"] == "Memorial Day to Labor Day"
+    assert after["status"] == "working" and after["waiting"] is None
+    assert "you said “Memorial Day to Labor Day”" in after["trail"]
+
+
+@pytest.mark.anyio
+async def test_questions_survive_a_restart_and_a_run_it_cut_short_shows_failed(tmp_path: Path):
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        cut = run_of(await http.post("/runs", data={"question": E1, "agent": "claude"}))
+        waiting = run_of(await http.post("/runs", data={"question": "How many?", "agent": "codex"}))
+        await runner.post("/runner/claim")
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        cut_short = await state(http, cut)
+        still_queued = (await state(http, waiting))["status"]
+        late = await runner.post(f"/runner/{cut}/done", json={"exit": 0})
+        claimed = (await runner.post("/runner/claim")).json()
+        home = (await http.get("/")).text
+
+    assert (cut_short["status"], cut_short["reason"]) == ("failed", RESTARTED)
+    assert still_queued == "queued" and late.status_code == 409
+    assert claimed["run_id"] == waiting
+    assert E1 in home and "How many?" in home

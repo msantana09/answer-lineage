@@ -96,10 +96,11 @@ run_claude() {
     cd "$workdir"
     ANSWER_LINEAGE_CLAUDE_TOKEN=$claude_token ANSWER_LINEAGE_RUN_ID=$run_id \
       ANSWER_LINEAGE_QUESTION=$(question_header "$question") MAX_MCP_OUTPUT_TOKENS=1000000 \
-      claude -p "$question" --model claude-opus-5-5 --tools "" --strict-mcp-config \
+      claude -p --model claude-opus-5-5 --tools "" --strict-mcp-config \
       --mcp-config "$agents_root/gate.json" \
       --allowedTools mcp__gate__search_glossary,mcp__gate__lookup,mcp__gate__ask,mcp__gate__run_query,mcp__gate__answer \
-      --no-chrome --setting-sources "" --output-format stream-json --verbose </dev/null
+      --no-chrome --setting-sources "" --output-format stream-json --verbose \
+      -- "$question" </dev/null
   ) >"$events" || status=$?
   rm -rf "$workdir"
   return "$status"
@@ -113,14 +114,19 @@ run_claude() {
 run_codex() {
   local question=$1 run_id=$2 events=$3 session=$4 workdir thread status=0
   # TOML reads no environment, so the gate's URL is appended to codex.toml's last table, the gate's.
-  { cat "$agents_root/codex.toml"; printf 'url = "%s"\n' "$gate_url"; } >"$codex_home/config.toml"
+  # The file is written beside the config and moved into place, so a Codex run starting meanwhile
+  # reads it whole.
+  local config
+  config=$(mktemp "$codex_home/config.XXXXXX")
+  { cat "$agents_root/codex.toml"; printf 'url = "%s"\n' "$gate_url"; } >"$config"
+  mv "$config" "$codex_home/config.toml"
   workdir=$(mktemp -d)
   (
     cd "$workdir"
     CODEX_HOME=$codex_home ANSWER_LINEAGE_CODEX_TOKEN=$codex_token ANSWER_LINEAGE_RUN_ID=$run_id \
       ANSWER_LINEAGE_QUESTION=$(question_header "$question") \
-      codex exec --strict-config --skip-git-repo-check --sandbox read-only --json "$question" \
-      </dev/null
+      codex exec --strict-config --skip-git-repo-check --sandbox read-only --json \
+      -- "$question" </dev/null
   ) >"$events" || status=$?
   rm -rf "$workdir"
   thread=$(jq -r 'select(.type == "thread.started") | .thread_id' "$events" 2>/dev/null | head -n 1)

@@ -68,6 +68,22 @@ The report reads only the question file and the run directory's `runs.jsonl`, `f
 uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > runs/<UTC date>/report.md
 ```
 
+## Use it in a browser
+
+The gate serves a page to ask a question, follow the agent as it works, answer what it asks you
+and read the answer. The gate runs on one machine; the agents run on the machine
+you browse from, through `scripts/serve_ui_runs.sh`.
+
+1. Forward the gate's port: `ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8471:127.0.0.1:8471 <gate host>`
+2. Start the runner in a terminal at the checkout's root: `scripts/serve_ui_runs.sh`
+3. Open http://127.0.0.1:8471 and paste the asker's key, `ANSWER_LINEAGE_ASKER_TOKEN` from
+   `.env.secrets`, once.
+
+The runner takes each question as it arrives and runs it at once, so several can run together;
+each run's events go to `runs/ui/events/`. Stop it with Ctrl-C: the runs it started stop and show
+as failed. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
+stops at the first question it does not know, which ends that run.
+
 ## Layout
 
 | Path | Holds |
@@ -78,7 +94,7 @@ uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > 
 | `schema/` | The tables and columns the gate serves, per dataset |
 | `ledger/` | What is known about each column and code value, per dataset |
 | `glossary/` | The business terms and certified measures, per dataset |
-| `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views |
+| `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views, running the questions asked in the browser |
 | `questions/` | The question files the runs take: per question its `id`, `level`, `question`, `intended_meaning` (what its asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data cannot answer it, `reference_sql`: one row of the values a right answer states, where a column named `<x>_percent` is a share in percent (stated only with `%` or `percent`) and a column named `<x>_name` is the name that may state column `<x>`'s code |
 | `gate.json`, `codex.toml` | How Claude Code and Codex reach the gate, with its tools only |
 | `.env.template` | The settings the gate and the launchers read |
