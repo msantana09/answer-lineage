@@ -44,12 +44,14 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from answer_lineage.submissions import NotRunning, Submission
+from answer_lineage.views import AGENT_NAMES
 
 if TYPE_CHECKING:
     from answer_lineage.gate import AskerRoutes, Gate
 
-AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
-"""The agents a runner can run, by the name it claims a run with, and the name the pages show."""
+_NO_FRAMING = {"Content-Security-Policy": "frame-ancestors 'self'"}
+"""Lets only the gate's own pages frame a page, so another site cannot frame one and steer a click
+onto its buttons."""
 _STYLE_DIR = Path(__file__).parent / "style"
 _KIT = "".join(
     (_STYLE_DIR / name).read_text(encoding="utf-8") for name in ("tokens.css", "app.css")
@@ -195,8 +197,6 @@ _ICONS = """<svg class="sprite" aria-hidden="true" focusable="false">
 <symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
 <symbol id="i-alert" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/>
 <path d="M8 5v3.6M8 10.8v.1"/></symbol>
-<symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/>
-<path d="M8 7.2v3.6M8 5.2v.1"/></symbol>
 </svg>"""
 
 _MARK = (
@@ -317,14 +317,13 @@ def _page(title: str, body: str, crumb: str | None = None) -> HTMLResponse:
         f'<body>{_ICONS}<div class="app"><header class="topbar"><div class="crumb">{home}'
         f"{_icon('chev')}{trail}</div></header>"
         f'<main class="a-content"><div class="col">{body}</div></main></div>'
-        f"<script>{_SCRIPT}</script></body></html>\n"
+        f"<script>{_SCRIPT}</script></body></html>\n",
+        headers=_NO_FRAMING,
     )
 
 
-def _alert(tone: str, title: str, text: str) -> str:
-    icon = _icon("alert" if tone == "danger" else "info")
-    heading = f"<b>{title}</b>" if title else ""
-    return f'<div class="alert {tone}">{icon}<div>{heading}<p>{text}</p></div></div>'
+def _alert(title: str, text: str) -> str:
+    return f'<div class="alert danger">{_icon("alert")}<div><b>{title}</b><p>{text}</p></div></div>'
 
 
 def _same_origin(request: Request) -> bool:
@@ -407,7 +406,7 @@ class Ui:
         question = form.get("question")
         question = question.strip() if isinstance(question, str) else ""
         if not question:
-            error = _alert("danger", "Write a question, then press Ask.", "Nothing was sent.")
+            error = _alert("Write a question, then press Ask.", "Nothing was sent.")
             page = self._home(error)
             page.status_code = 400
             return page
@@ -419,7 +418,7 @@ class Ui:
     async def run_page(self, request: Request) -> Response:
         submission = self.submissions.get(request.path_params["run_id"])
         if submission is None:
-            body = _alert("danger", "No question was asked here with that run.", "")
+            body = _alert("No question was asked here with that run.", "")
             page = _page("Not found", f'{body}<p><a href="/">All questions</a></p>', "Not found")
             page.status_code = 404
             return page
@@ -446,21 +445,12 @@ class Ui:
                 f'<div class="meta">{status.badge()}{named}'
                 f'<span class="mono">{escape(run_id)}</span></div></section>'
             ]
-        if status.key == "queued":
-            parts.append(
-                _alert(
-                    "info",
-                    "",
-                    "Questions start once <code>scripts/serve_ui_runs.sh</code> is running.",
-                )
-            )
         if status.key == "waiting":
             reply = f"/api/runs/{escape(run_id)}/questions/{escape(asked[0].id)}"
             parts.append(self._ask_card(reply, agent, asked[0].question, asked[0].options))
         if status.key == "failed":
             parts.append(
                 _alert(
-                    "danger",
                     f"The run failed: {escape(status.reason or '')}.",
                     'Ask it again from <a href="/">the questions page</a>.',
                 )

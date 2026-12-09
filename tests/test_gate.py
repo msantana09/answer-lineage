@@ -880,9 +880,11 @@ async def test_another_site_can_neither_ask_nor_reply(tmp_path: Path):
             refused.append((await client.post("/runs", data={"question": E1})).status_code)
             reply = await client.post("/api/runs/run-1/questions/q-1", json={"option": 1})
             refused.append(reply.status_code)
+        home = await no_origin.get("/")
 
     assert refused == [403] * 6
     assert not (tmp_path / "submissions.jsonl").exists()
+    assert home.headers["content-security-policy"] == "frame-ancestors 'self'"
 
 
 @pytest.mark.anyio
@@ -954,7 +956,7 @@ async def test_a_question_asked_in_the_browser_is_claimed_run_and_ends_answered_
     assert "Wrote the answer" in answered["trail"]
     assert (failed["status"], failed["reason"]) == ("failed", "Claude exited with status 1")
     assert again.status_code == 409
-    assert frame.status_code == 200 and "answered by codex" in frame.text
+    assert frame.status_code == 200 and "answered by Codex" in frame.text
     assert review.status_code == 200 and "Reviewer view" in review.text
     assert 'name="agent"' not in home and "<td>Codex</td>" in home and "<td>Claude</td>" in home
 
@@ -979,9 +981,11 @@ async def test_a_reply_sent_from_the_run_page_reaches_the_agent_waiting_on_it(tm
                 with anyio.fail_after(10):
                     while (await state(http, run_id))["status"] != "waiting":
                         await anyio.sleep(0.01)
-                page = (await http.get(f"/runs/{run_id}")).text
+                run_page = await http.get(f"/runs/{run_id}")
+                page = run_page.text
                 sent = await http.post(attribute(page, "data-reply"), json={"option": 2})
                 assert sent.status_code == 200
+                assert run_page.headers["content-security-policy"] == "frame-ancestors 'self'"
                 assert SUMMER["question"] in page and "Claude asks you" in page
                 assert 'data-option="2">Memorial Day' in page
         after = await state(http, run_id)

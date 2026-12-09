@@ -80,8 +80,9 @@ you browse from, through `scripts/serve_ui_runs.sh`.
 3. Open http://127.0.0.1:8471
 
 The runner takes each question as it arrives and runs it at once, so several can run together;
-each run's events go to `runs/ui/events/`, and the run's page names the agent that took it. Stop it with Ctrl-C: the runs it started stop and show
-as failed, unless their agent had already answered. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
+each run's events go to `runs/ui/events/`, and the run's page names the agent that took it. Stop
+it with Ctrl-C: the runs it started stop and show as failed, unless their agent had already
+answered. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
 stops at the first question it does not know, which ends that run.
 
 ## Layout

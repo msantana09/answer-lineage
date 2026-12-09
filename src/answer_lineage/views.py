@@ -19,6 +19,8 @@ from answer_lineage.glossary import Glossary
 from answer_lineage.prose import NOTED
 from answer_lineage.receipt import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 
+AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
+"""The agents, by the name their token and a runner's claim give them, and the name pages show."""
 _TAG_WORDS = {
     "certified": "Certified",
     "you said": "You said",
@@ -68,7 +70,7 @@ def asker_view(lines: Sequence[Mapping[str, Any]], glossary: Glossary) -> str:
     body = [
         f"<h1>{escape(answer['question'])}</h1>",
         f'<p class="muted">Run {escape(answer["run_id"])} · answered by '
-        f"{escape(answer['agent'])}</p>",
+        f"{AGENT_NAMES[answer['agent']]}</p>",
         *_answer_parts(answer, lines, glossary),
     ]
     return _page("Answer", body)
@@ -92,7 +94,7 @@ def reviewer_view(lines: Sequence[Mapping[str, Any]], glossary: Glossary) -> str
     body = [
         f"<h1>{escape(answer['question'])}</h1>",
         f'<p class="muted">Reviewer view · run {escape(answer["run_id"])} · answered by '
-        f"{escape(answer['agent'])} · {len(flags)} flag{'s' if len(flags) != 1 else ''}</p>",
+        f"{AGENT_NAMES[answer['agent']]} · {len(flags)} flag{'s' if len(flags) != 1 else ''}</p>",
         "<h2>Flags to judge</h2>",
         _list(flags, "flags") if flags else '<p class="ok">No flags.</p>',
         *_answer_parts(answer, lines, glossary),
