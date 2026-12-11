@@ -1,0 +1,586 @@
+"""HTML fragments the run page, the asker view and the reviewer page share, read from the gate's
+receipt lines (`Gate._record`: search, lookup, ask, query, answer).
+
+Every value from a person, an agent or the dataset is escaped. The fragments use the classes of
+`style/app.css`. `agent` is always the agent's name as pages show it ("Claude"). `voice` says who
+reads: "asker" addresses the person who asked ("you said"), "reviewer" a third party ("the asker
+said").
+"""
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from html import escape
+from typing import Any, Literal
+
+from answer_lineage.glossary import Glossary
+from answer_lineage.prose import number_spans
+from answer_lineage.receipt import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+
+Line = Mapping[str, Any]
+Voice = Literal["asker", "reviewer"]
+TimeForm = Literal["minute", "second", "day"]
+
+STATUS_WORDS = {
+    "queued": "Waiting to start",
+    "working": "Working",
+    "waiting": "Waiting for you",
+    "answered": "Answered",
+    "declined": "Can't answer",
+    "failed": "Failed",
+}
+"""A run's status, by its key, in the asker's words."""
+
+_TIME_FORMS: dict[TimeForm, str] = {
+    "minute": "%H:%M UTC",
+    "second": "%H:%M:%S UTC",
+    "day": "%d %b %H:%M UTC",
+}
+_ALSO_IN = {
+    "question": "your question",
+    "asker's replies": "your replies",
+    "measure definition": "the certified definition",
+    "final query": "the final query",
+}
+# Where a clause of a query starts, outside quoted text: each starts a new line when shown.
+_CLAUSE = re.compile(
+    r"'(?:[^']|'')*'|\"[^\"]*\"|`[^`]*`"
+    r"|\s+(?P<clause>\b(?:FROM|WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|QUALIFY|LIMIT|UNION(?:\s+ALL)?"
+    r"|(?:(?:LEFT|RIGHT|FULL|INNER|CROSS)\s+)?(?:OUTER\s+)?JOIN)\b)",
+    re.IGNORECASE,
+)
+
+
+def status_html(key: str, label: str) -> str:
+    """A status dot and word; `key` is queued, working, waiting, answered, declined or failed."""
+    return f'<span class="st {escape(key)}">{escape(label)}</span>'
+
+
+def time_html(at: str, form: TimeForm = "minute") -> str:
+    """A time element in UTC, which the page's script rewrites in the reader's zone by its
+    `data-form`: minute (20:42), second (20:42:02) or day (9 Dec 20:42)."""
+    try:
+        moment = datetime.fromisoformat(at)
+    except ValueError:
+        return escape(at)
+    shown = moment.strftime(_TIME_FORMS[form])
+    return f'<time datetime="{escape(at)}" data-form="{form}">{shown}</time>'
+
+
+def envelope_rows(enveloped: str) -> list[dict[str, Any]]:
+    """The rows inside an untrusted-data envelope; raise ValueError when it is not one."""
+    lines = enveloped.splitlines()
+    if len(lines) < 2 or lines[0] != UNTRUSTED_OPEN or lines[-1] != UNTRUSTED_CLOSE:
+        raise ValueError("not one untrusted-data envelope")
+    return [json.loads(line) for line in lines[1:-1]]
+
+
+def rows_table(enveloped: str) -> str:
+    """The rows of an untrusted-data envelope as a scrolling table, values as returned."""
+    rows = envelope_rows(enveloped)
+    if not rows:
+        return '<p class="empty">No rows.</p>'
+    columns = list(rows[0])
+    head = "".join(f"<th>{escape(str(column))}</th>" for column in columns)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{escape(_value(row.get(c)))}</td>" for c in columns) + "</tr>"
+        for row in rows
+    )
+    return (
+        f'<div class="tw"><table class="mini"><thead><tr>{head}</tr></thead>'
+        f"<tbody>{body}</tbody></table></div>"
+    )
+
+
+def sql_html(sql: str) -> str:
+    """A query in a pre block, each clause on its own line."""
+    lines = _CLAUSE.sub(lambda m: "\n" + m["clause"] if m["clause"] else m[0], sql.strip())
+    return f"<pre>{escape(lines)}</pre>"
+
+
+_TABLE_RULE = re.compile(r"\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?")
+_BULLET = re.compile(r"[-*•]\s+")
+_NUMBERED = re.compile(r"\d+[.)]\s+")
+
+
+def answer_text_html(text: str, prose: Sequence[Mapping[str, Any]]) -> str:
+    """The agent's text, its formatting rendered after escaping (paragraphs, line breaks, bullet
+    and numbered lists, bold, pipe tables; no HTML, links or images), with each written number
+    marked: one in the final query's result is a highlighted button with `data-num` set to its
+    index in `prose`, any other is dotted. When the numbers found in the text do not line up with
+    `prose` (a record written before a checker change), the text is shown unmarked."""
+    spans = number_spans(text)
+    lined_up = len(spans) == len(prose) and all(
+        text[start:end] == number["written"] and "\n" not in number["written"]
+        for (start, end), number in zip(spans, prose, strict=True)
+    )
+    marks: dict[int, tuple[int, str]] = {}
+    if lined_up:
+        for index, ((start, end), number) in enumerate(zip(spans, prose, strict=True)):
+            written = escape(text[start:end])
+            if number["matched"]:
+                mark = (
+                    f'<button type="button" class="n" data-num="{index}" '
+                    f'aria-label="{written}: where this number came from">{written}</button>'
+                )
+            else:
+                mark = f'<span class="d">{written}</span>'
+            marks[start] = (end, mark)
+    return f'<div class="say">{_Formatted(text, marks).html()}</div>'
+
+
+def _kind(line: str) -> str:
+    """What a line of the agent's text starts: a table row, a list item, prose, or nothing."""
+    if not line:
+        return "blank"
+    if line.startswith("|"):
+        return "row"
+    if _BULLET.match(line):
+        return "bullet"
+    if _NUMBERED.match(line):
+        return "numbered"
+    return "text"
+
+
+class _Formatted:
+    """The agent's text as blocks: paragraphs, lists and tables. Every piece is a range of the raw
+    text, so a number mark, keyed by the offset where its number starts, lands inside whichever
+    paragraph, item or cell holds it."""
+
+    def __init__(self, text: str, marks: Mapping[int, tuple[int, str]]) -> None:
+        self.text = text
+        self.marks = marks
+
+    def html(self) -> str:
+        groups: list[tuple[str, list[tuple[int, int]]]] = []
+        at = 0
+        for raw in self.text.split("\n"):
+            span = (at, at + len(raw))
+            at += len(raw) + 1
+            kind = _kind(raw.strip())
+            if groups and groups[-1][0] == kind:
+                groups[-1][1].append(span)
+            else:
+                groups.append((kind, [span]))
+        blocks = []
+        for kind, spans in groups:
+            if kind == "row":
+                blocks.append(self._table(spans))
+            elif kind == "bullet":
+                items = "".join(f"<li>{self._inline(*self._after_bullet(s))}</li>" for s in spans)
+                blocks.append(f"<ul>{items}</ul>")
+            elif kind == "numbered":
+                # The item keeps its own "1." so a number the check counted there stays marked.
+                items = "".join(f"<li>{self._inline(*span)}</li>" for span in spans)
+                blocks.append(f'<ol class="keep">{items}</ol>')
+            elif kind == "text":
+                blocks.append(f"<p>{'<br>'.join(self._inline(*span) for span in spans)}</p>")
+        return "".join(blocks)
+
+    def _after_bullet(self, span: tuple[int, int]) -> tuple[int, int]:
+        start, end = span
+        while self.text[start].isspace():
+            start += 1
+        marker = _BULLET.match(self.text, start)
+        return (marker.end() if marker else start, end)
+
+    def _table(self, spans: list[tuple[int, int]]) -> str:
+        rule = [_TABLE_RULE.fullmatch(self.text[start:end].strip()) for start, end in spans]
+        head = len(spans) > 1 and rule[1] is not None
+        rows = []
+        for number, span in enumerate(spans):
+            if rule[number]:
+                continue
+            tag = "th" if head and number == 0 else "td"
+            cells = "".join(f"<{tag}>{self._inline(*cell)}</{tag}>" for cell in self._cells(span))
+            rows.append(f"<tr>{cells}</tr>")
+        return f'<div class="tw"><table>{"".join(rows)}</table></div>'
+
+    def _cells(self, span: tuple[int, int]) -> list[tuple[int, int]]:
+        """The cell ranges of a table row: between its bars, the outer bars optional."""
+        start, end = span
+        line = self.text[start:end]
+        first = start + len(line) - len(line.lstrip())
+        last = start + len(line.rstrip()) - 1
+        edges = [at for at in range(first, last + 1) if self.text[at] == "|"]
+        if self.text[first] != "|":
+            edges.insert(0, first - 1)
+        if self.text[last] != "|":
+            edges.append(last + 1)
+        return [(edges[i] + 1, edges[i + 1]) for i in range(len(edges) - 1)]
+
+    def _inline(self, start: int, end: int) -> str:
+        """The range escaped, with its number marks and `**bold**`; an unpaired `**` stays as
+        typed."""
+        while start < end and self.text[start].isspace():
+            start += 1
+        while end > start and self.text[end - 1].isspace():
+            end -= 1
+        stars = []
+        at = start
+        while at < end:
+            if at in self.marks:
+                at = self.marks[at][0]
+            elif self.text.startswith("**", at) and at + 2 <= end:
+                stars.append(at)
+                at += 2
+            else:
+                at += 1
+        if len(stars) % 2:
+            stars.pop()
+        bold = set(stars)
+        out = []
+        opened = False
+        at = plain = start
+        while at < end:
+            if at in self.marks:
+                out.append(escape(self.text[plain:at]))
+                at, mark = self.marks[at]
+                out.append(mark)
+                plain = at
+            elif at in bold:
+                out.append(escape(self.text[plain:at]))
+                out.append("</strong>" if opened else "<strong>")
+                opened = not opened
+                at = plain = at + 2
+            else:
+                at += 1
+        out.append(escape(self.text[plain:end]))
+        return "".join(out)
+
+
+def check_line(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
+    """The line under an answer: which of its numbers match the final query's result, and that
+    nothing else was checked."""
+    name = escape(agent)
+    if not prose:
+        text = f"{name} wrote no number to check. The wording and the verdict are not checked."
+    elif all(number["matched"] for number in prose):
+        text = (
+            "Every number matches the final query's result. "
+            f"The wording and the verdict are {name}'s and are not checked."
+        )
+    else:
+        text = (
+            "Highlighted numbers match the final query's result. Dotted ones were not found in "
+            f"it. The wording and the verdict are {name}'s and are not checked."
+        )
+    return f'<p class="note">{text}</p>'
+
+
+def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
+    """The tags under an answer, from its comparison: the certified measure, each reply its
+    final query rests on, and the count of the agent's own choices. Each opens the details panel
+    at "What this answer rests on" (`data-go="rests"`)."""
+    comparison = answer["comparison"]
+    measure = comparison["measure"]
+    if measure is None:
+        tags = ["No certified measure"]
+    elif _certified(comparison):
+        tags = [f"Certified: {measure}"]
+    else:
+        tags = [f"{measure}, not confirmed as certified"]
+    cited = _cited(comparison)
+    for ask in _asks(lines):
+        if ask["question_id"] in cited:
+            said = "You said" if cited[ask["question_id"]] else "You said, not confirmed"
+            tags.append(f"{said}: “{ask['reply']['words']}”")
+    if comparison["assumptions"]:
+        choices = _choices(comparison)
+        tags.append(f"{agent}'s own choices: {choices or 'none'}")
+    else:
+        tags.append("No conditions found in the final query")
+    buttons = "".join(
+        f'<button type="button" class="tag" data-go="rests">{escape(tag)}</button>' for tag in tags
+    )
+    return f'<div class="tags">{buttons}</div>'
+
+
+def rests_html(answer: Line, lines: Sequence[Line], glossary: Glossary, agent: str) -> str:
+    """The body of "What this answer rests on": the certified measure and its definition, every
+    question the agent asked with the reply (marked when the final query cites it without code
+    confirming it), and the count of the agent's own choices."""
+    comparison = answer["comparison"]
+    name = escape(agent)
+    measure = comparison["measure"]
+    if measure is None:
+        certified = "None used"
+    else:
+        definition = escape(next(m.definition for m in glossary.measures if m.name == measure))
+        if _certified(comparison):
+            certified = f"<b>{escape(measure)}.</b> {definition}"
+        else:
+            certified = (
+                f"<b>{escape(measure)}</b>, named by {name}; not confirmed as the certified "
+                f"calculation. Its definition: {definition}"
+            )
+    blocks = [_kv("Certified definition", certified)]
+    cited = _cited(comparison)
+    asks = _asks(lines)
+    for ask in asks:
+        reply, question = escape(ask["reply"]["words"]), escape(ask["question"])
+        how = ", in your own words," if ask["reply"]["option"] is None else ","
+        said = f"“{reply}”{how} to “{question}”"
+        if cited.get(ask["question_id"]) is False:
+            said += (
+                '<span class="warn">Not confirmed</span><p class="note">This could not be '
+                "matched to your reply. Check it is what you meant.</p>"
+            )
+        blocks.append(_kv("Your answer", said))
+    if not asks:
+        blocks.append(_kv("Your answers", f"{name} asked you nothing."))
+    choices = _choices(comparison)
+    if not comparison["assumptions"]:
+        blocks.append(_kv("Conditions", f"No conditions were found in {name}'s final query."))
+    else:
+        blocks.append(
+            _kv(
+                f"{name}'s own choices",
+                f"{choices}. Each is listed under the last step of What {name} did."
+                if choices
+                else "None",
+            )
+        )
+    return "".join(blocks)
+
+
+def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
+    """The body of "The numbers": each written number as row `num-<index>`, saying whether it
+    matches the final query's result, and when it does not, where else it is found; then the
+    check line."""
+    rows = []
+    for index, number in enumerate(prose):
+        if number["matched"]:
+            found = '<span class="src q">Matches the final query\'s result</span>'
+        else:
+            places = [_ALSO_IN[source] for source in number["also_in"] if source in _ALSO_IN]
+            what = (
+                f"Found in {' and '.join(places)}, not the result"
+                if places
+                else "Not found in the final query's result"
+            )
+            found = f'<span class="src w">{what}</span>'
+        rows.append(
+            f'<tr id="num-{index}"><td>{escape(number["written"])}</td><td>{found}</td></tr>'
+        )
+    table = f'<table class="nums"><tbody>{"".join(rows)}</tbody></table>' if rows else ""
+    return table + check_line(prose, agent)
+
+
+def steps_html(
+    lines: Sequence[Line], glossary: Glossary, agent: str, voice: Voice = "asker"
+) -> str:
+    """Every receipt line of a run as a step that opens in place, in the order they were written;
+    an answer before the last is marked as replaced. The reviewer's page prints the final query
+    in its own card, so there a step with the same query says so instead of printing it again."""
+    answers = [line for line in lines if line["kind"] == "answer"]
+    last = answers[-1] if answers else None
+    final_sql = " ".join(last["sql"].split()) if last is not None and voice == "reviewer" else None
+    steps = "".join(
+        step_html(
+            line,
+            glossary,
+            agent,
+            voice,
+            line["kind"] == "answer" and line is not last,
+            final_sql is not None and _sql_of(line) == final_sql,
+        )
+        for line in lines
+    )
+    return f'<div class="steps">{steps}</div>'
+
+
+def _sql_of(line: Line) -> str | None:
+    """A query or answer line's SQL with its whitespace normalized; None for any other line."""
+    if line["kind"] == "query":
+        return " ".join(line["receipt"]["sql"].split())
+    if line["kind"] == "answer":
+        return " ".join(line["sql"].split())
+    return None
+
+
+def step_html(
+    line: Line,
+    glossary: Glossary,
+    agent: str,
+    voice: Voice = "asker",
+    replaced: bool = False,
+    same_as_final: bool = False,
+) -> str:
+    """One receipt line as a step: its time and a summary in plain words, opening to its
+    technical detail. The asker sees minutes, the reviewer seconds."""
+    summary, detail = _step(line, glossary, agent, voice, replaced, same_as_final)
+    at = time_html(line["at"], "minute" if voice == "asker" else "second")
+    return (
+        f'<details><summary><span class="t">{at}</span><span>{summary}</span></summary>'
+        f'<div class="det">{detail}</div></details>'
+    )
+
+
+def step_summary(
+    line: Line, glossary: Glossary, agent: str, voice: Voice = "asker", replaced: bool = False
+) -> str:
+    """One receipt line's summary in plain words, as a step shows it, without its detail."""
+    return _step(line, glossary, agent, voice, replaced, False)[0]
+
+
+_SAME_QUERY = '<p class="note">Same query as the final answer.</p>'
+
+
+def _step(
+    line: Line, glossary: Glossary, agent: str, voice: Voice, replaced: bool, same_as_final: bool
+) -> tuple[str, str]:
+    """A receipt line's summary in plain words and its technical detail."""
+    kind = line["kind"]
+    name = escape(agent)
+    if kind == "search":
+        words, entries = escape(line["words"]), line["entries"]
+        measures = {measure.name for measure in glossary.measures}
+        certified = [entry for entry in entries if entry in measures]
+        if not entries:
+            summary = f"Searched the glossary for “{words}”: nothing found"
+        else:
+            summary = f"Searched the glossary for “{words}”: {_count(len(entries), 'term')}"
+            if certified:
+                which = "measure" if len(certified) == 1 else "measures"
+                summary += f", including the certified {which} {escape(' and '.join(certified))}"
+        terms = "".join(
+            f'<span class="cert">{escape(entry)} · certified measure</span>'
+            if entry in measures
+            else f"<span>{escape(entry)}</span>"
+            for entry in entries
+        )
+        detail = _dk("Words searched") + f"<code>{words}</code>"
+        if entries:
+            detail += _dk(f"Terms found ({len(entries)})") + f'<div class="terms">{terms}</div>'
+        return summary, detail
+    if kind == "lookup":
+        resolved = line["resolved"]
+        if resolved is None:
+            summary = "Looked up something the data does not hold"
+        elif " -> " in resolved:
+            summary = "Looked up how two tables' keys match"
+        elif " = '" in resolved:
+            summary = "Looked up a code value"
+        elif "." in resolved:
+            summary = "Looked up a column"
+        else:
+            summary = f"Looked up the {escape(resolved)} table"
+        detail = _dk("Subject") + f"<code>{escape(line['subject'])}</code>"
+        if resolved is not None and resolved != line["subject"]:
+            detail += _dk("Read as") + f"<code>{escape(resolved)}</code>"
+        return summary, detail
+    if kind == "query":
+        purpose = line["receipt"]["question"]
+        rows = _count(line["row_count"], "row")
+        summary = f"Ran a query: {escape(purpose)} ({rows})" if purpose else f"Ran a query ({rows})"
+        detail = _dk("Purpose") + escape(purpose) if purpose else ""
+        if same_as_final:
+            return summary, detail + _SAME_QUERY
+        detail += _dk("Query") + sql_html(line["receipt"]["sql"])
+        detail += _dk(f"Result ({rows})") + rows_table(line["answer"])
+        return summary, detail
+    if kind == "ask":
+        question, reply = escape(line["question"]), escape(line["reply"]["words"])
+        picked = line["reply"]["option"]
+        if voice == "asker":
+            summary = f"Asked you “{question}”; you said “{reply}”"
+            pick, own = " · your pick", "Your answer, in your own words"
+        else:
+            summary = f"Asked “{question}”; the asker said “{reply}”"
+            pick, own = " · picked", "The asker's answer, in their own words"
+        detail = _dk(f"{name} asked") + question
+        if line["options"]:
+            options = "".join(
+                f'<li class="pick">{escape(option)}{pick}</li>'
+                if number == picked
+                else f"<li>{escape(option)}</li>"
+                for number, option in enumerate(line["options"], start=1)
+            )
+            detail += _dk("Choices offered") + f'<ol class="ch">{options}</ol>'
+        if picked is None:
+            detail += _dk(own) + reply
+        return summary, detail
+    if kind == "answer":
+        rows = _count(line["row_count"], "row")
+        if replaced:
+            summary = "Ran a query and wrote an answer it later replaced"
+        elif line.get("declined", False):
+            summary = "Ran the final query and said the data can't answer"
+        else:
+            summary = "Ran the final query and wrote the answer"
+        if same_as_final:
+            detail = _SAME_QUERY
+        else:
+            detail = _dk("Query" if replaced else "Final query") + sql_html(line["sql"])
+            detail += _dk(f"Result ({rows})") + rows_table(line["answer"])
+        comparison = line["comparison"]
+        detail += _dk("Where the query's conditions came from")
+        if comparison["assumptions"]:
+            conditions = "".join(
+                f"<tr><td><code>{escape(a['sql'])}</code></td>"
+                f"<td>{escape(_source(a['tag'], comparison['measure'], agent, voice))}</td></tr>"
+                for a in comparison["assumptions"]
+            )
+            detail += (
+                '<div class="tw"><table class="mini"><thead><tr><th>Condition</th><th>From</th>'
+                f"</tr></thead><tbody>{conditions}</tbody></table></div>"
+            )
+        else:
+            detail += '<p class="empty">No conditions were found in the query.</p>'
+        return summary, detail
+    return escape(kind), '<p class="empty">Nothing more recorded.</p>'
+
+
+def _source(tag: str, measure: str | None, agent: str, voice: Voice) -> str:
+    """Where an assumption came from, in the reader's words."""
+    said = "You said" if voice == "asker" else "Asker said"
+    return {
+        "certified": f"Certified: {measure}",
+        "you said": said,
+        "you said, not confirmed": f"{said}, not confirmed",
+        "agent's choice": f"{agent}'s choice",
+    }[tag]
+
+
+def _asks(lines: Sequence[Line]) -> list[Line]:
+    return [line for line in lines if line["kind"] == "ask"]
+
+
+def _certified(comparison: Mapping[str, Any]) -> bool:
+    """Whether any assumption of the final query is tagged certified."""
+    return any(a["tag"] == "certified" for a in comparison["assumptions"])
+
+
+def _cited(comparison: Mapping[str, Any]) -> dict[str, bool]:
+    """The questions the final query's assumptions cite, each with whether every assumption
+    citing it was confirmed against the reply."""
+    cited: dict[str, bool] = {}
+    for a in comparison["assumptions"]:
+        question_id = a.get("question_id")
+        if question_id is not None:
+            confirmed = a["tag"] != "you said, not confirmed"
+            cited[question_id] = cited.get(question_id, True) and confirmed
+    return cited
+
+
+def _choices(comparison: Mapping[str, Any]) -> int:
+    return sum(1 for a in comparison["assumptions"] if a["tag"] == "agent's choice")
+
+
+def _kv(key: str, value: str) -> str:
+    return f'<div class="kv"><div class="k">{key}</div>{value}</div>'
+
+
+def _dk(key: str) -> str:
+    return f'<div class="dk">{key}</div>'
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _value(value: object) -> str:
+    """A result value as returned: text as is, anything else as JSON writes it."""
+    return value if isinstance(value, str) else json.dumps(value)

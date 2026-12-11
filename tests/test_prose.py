@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from answer_lineage.prose import check_prose
+from answer_lineage.prose import check_prose, number_spans, written_numbers
 
 QUESTION = "Someone said only about 70 percent of flights were on time this summer. Is that right?"
 QUERY = (
@@ -66,3 +66,10 @@ def test_a_whole_number_does_not_match_a_value_below_its_last_digit(
 def test_years_and_calendar_dates_are_not_checked() -> None:
     text = "From June 1 to 8/31/2026, in summer 2026 (2026-06-01 on), 78% were on time."
     assert checked(text, [{"on_time": Decimal("0.78")}]) == [("78%", True, ())]
+
+
+def test_number_spans_point_at_each_written_number_after_a_date() -> None:
+    text = "From June 1, 2026 to 8/31, 71.4% of 2,042,600 flights, some 13.6 million seats."
+    spans = [text[start:end] for start, end in number_spans(text)]
+    assert spans == [number.written for number in written_numbers(text)]
+    assert spans == ["71.4%", "2,042,600", "13.6 million"]

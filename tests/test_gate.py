@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from html import escape, unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -738,11 +739,22 @@ async def test_an_answer_runs_its_query_and_is_compared_checked_and_viewable(tmp
     ]
     assert page.status_code == 200 and "You said" in page.text and "Certified" in page.text
     assert "Glossary search" not in page.text
-    assert "15 (measure definition), 0 (final query)" in page.text
-    assert "The written answer says 70%, which is not in the result" in review.text
-    assert "says 15" not in review.text and "says 0" not in review.text
-    assert "· 1 flag<" in review.text
-    assert "Asked “By summer" in review.text
+    # Only the number found in the result is highlighted; each dotted one says where else it is.
+    assert re.findall(r'class="n" data-num="(\d+)"', page.text) == ["0"]
+    assert re.findall(r'<span class="d">([^<]*)</span>', page.text) == ["70%", "15", "0"]
+    assert numbers_shown(page.text) == [
+        ("12", "Matches the final query's result"),
+        ("70%", "Found in your question, not the result"),
+        ("15", "Found in the certified definition, not the result"),
+        ("0", "Found in the final query, not the result"),
+    ]
+    assert "Dotted ones were not found in it." in plain(page.text)
+    reviewed = plain(review.text)
+    assert (
+        "Numbers not in the result 70% (in the question) "
+        "Noted 15 (in the certified definition), 0 (in the final query)"
+    ) in reviewed
+    assert SUMMER["question"] + " “June to August” · option 1 of 2" in reviewed
     assert (refused.status_code, missing.status_code) == (401, 404)
     assert not_asked_here.status_code == 404
 
@@ -772,7 +784,7 @@ async def test_a_declined_answer_is_recorded_and_shown_as_declined(tmp_path: Pat
             page = (await http.get("/runs/run-1/asker")).text
 
     assert log_lines(tmp_path)[-1]["declined"] is True
-    assert "The agent declined: it says the data cannot answer the question." in page
+    assert "Codex says this data can't answer the question." in page
 
 
 @pytest.mark.anyio
@@ -857,14 +869,28 @@ def run_of(submitted: httpx2.Response) -> str:
     return submitted.headers["location"].removeprefix("/runs/")
 
 
-async def state(http: httpx2.AsyncClient, run_id: str) -> dict[str, Any]:
-    return (await http.get(f"/api/runs/{run_id}")).json()
+async def state(http: httpx2.AsyncClient, run_id: str, lines: int | None = None) -> dict[str, Any]:
+    """A run's state; with `lines`, as the page's script asks for it holding that many lines."""
+    query = "" if lines is None else f"?lines={lines}"
+    return (await http.get(f"/api/runs/{run_id}{query}")).json()
 
 
 def attribute(page: str, name: str) -> str:
     """The value of the one `name` attribute in a page."""
     (value,) = re.findall(rf'{name}="([^"]*)"', page)
     return value
+
+
+def plain(page: str) -> str:
+    """A page's words alone: no markup, style or script, its spaces collapsed to one."""
+    body = re.sub(r"<(style|script)>.*?</\1>", " ", page, flags=re.DOTALL)
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", body)).split())
+
+
+def numbers_shown(page: str) -> list[tuple[str, str]]:
+    """Each written number in a page's "The numbers", with what that row says of it."""
+    rows = re.findall(r'<tr id="num-\d+"><td>(.*?)</td><td>(.*?)</td></tr>', page)
+    return [(number, plain(found)) for number, found in rows]
 
 
 @pytest.mark.anyio
@@ -919,7 +945,9 @@ async def test_a_question_asked_in_the_browser_is_claimed_run_and_ends_answered_
     ):
         run_id = run_of(await http.post("/runs", data={"question": E1}))
         failing = run_of(await http.post("/runs", data={"question": "How many?"}))
+        empty = await http.post("/runs", data={"question": "  "})
         queued = await state(http, run_id)
+        queued_page = (await http.get(f"/runs/{run_id}")).text
         unclaimed = [
             (await runner.post("/runner/claim")).status_code,
             (await runner.post("/runner/claim", json={})).status_code,
@@ -939,13 +967,18 @@ async def test_a_question_asked_in_the_browser_is_claimed_run_and_ends_answered_
         again = await runner.post(f"/runner/{run_id}/done", json={"exit": 0})
         answered = await state(http, run_id)
         failed = await state(http, failing)
+        swapped = await state(http, run_id, lines=0)
+        current = await state(http, run_id, lines=answered["lines"])
         page = (await http.get(f"/runs/{run_id}")).text
-        frame = await http.get(attribute(page, "src"))
-        review = await http.get(re.findall(r'href="(/runs/[^"]*)"', page)[-1])
+        review = await http.get(f"/runs/{run_id}/views/reviewer")
+        asked_view = await http.get(f"/runs/{run_id}/views/asker")
+        missing = await http.get("/runs/nope")
         home = (await http.get("/")).text
 
     assert re.fullmatch(r"\d{8}T\d{6}Z-ui\.[0-9a-f]{12}", run_id)
+    assert empty.status_code == 400 and "Write a question, then press Ask." in empty.text
     assert (queued["status"], queued["agent"]) == ("queued", None)
+    assert "Not picked up yet" in queued_page and "Waiting to start" in queued_page
     assert unclaimed == [400, 400, 400]
     assert claimed == {"run_id": run_id, "question": E1, "agent": "codex"}
     assert second["run_id"] == failing and none_left.status_code == 204
@@ -953,12 +986,22 @@ async def test_a_question_asked_in_the_browser_is_claimed_run_and_ends_answered_
     assert "<span>Codex</span>" in working_page and "Codex is working" in working_page
     assert answered_but_running == "working"
     assert (answered["status"], answered["reason"]) == ("answered", None)
-    assert "Wrote the answer" in answered["trail"]
     assert (failed["status"], failed["reason"]) == ("failed", "Claude exited with status 1")
     assert again.status_code == 409
-    assert frame.status_code == 200 and "answered by Codex" in frame.text
-    assert review.status_code == 200 and "Reviewer view" in review.text
-    assert 'name="agent"' not in home and "<td>Codex</td>" in home and "<td>Claude</td>" in home
+    # The page's script asks with the lines it holds: it gets the thread and steps only when
+    # there are others.
+    assert "Every number matches the final query's result." in swapped["thread"]
+    assert "Ran the final query and wrote the answer" in swapped["steps"]
+    assert "thread" not in current and "steps" not in current
+    assert f"<title>Answered · {E1}</title>" in page
+    assert f'href="/runs/{run_id}/views/reviewer">Review</a>' in page
+    assert review.status_code == 200 and f'href="/runs/{run_id}">← The question</a>' in review.text
+    assert review.headers["content-security-policy"] == "frame-ancestors 'self'"
+    assert asked_view.status_code == 200 and '<div class="from">Codex</div>' in asked_view.text
+    assert missing.status_code == 404 and "No question at this link." in missing.text
+    assert 'name="agent"' not in home
+    assert '<span class="st answered">Answered</span>' in home
+    assert '<span class="st failed">Failed</span>' in home
 
 
 @pytest.mark.anyio
@@ -988,12 +1031,13 @@ async def test_a_reply_sent_from_the_run_page_reaches_the_agent_waiting_on_it(tm
                 assert run_page.headers["content-security-policy"] == "frame-ancestors 'self'"
                 assert SUMMER["question"] in page and "Claude asks you" in page
                 assert 'data-option="2">Memorial Day' in page
-        after = await state(http, run_id)
+        after = await state(http, run_id, lines=0)
 
     (answer,) = answers
     assert structured(answer)["words"] == "Memorial Day to Labor Day"
     assert after["status"] == "working" and after["waiting"] is None
-    assert "you said “Memorial Day to Labor Day”" in after["trail"]
+    assert '<div class="me">Memorial Day to Labor Day</div>' in after["thread"]
+    assert "you said “Memorial Day to Labor Day”" in after["steps"]
 
 
 @pytest.mark.anyio
@@ -1017,8 +1061,119 @@ async def test_a_run_stopped_while_its_agent_waits_shows_failed_with_no_reply_to
             await runner.post(f"/questions/{question['id']}", json={"option": 1})
 
     assert page is not None
-    assert "The run failed: the runner stopped during the run" in page.text
+    assert "This question did not finish." in page.text
+    assert "The service stopped while this was running." in page.text
+    assert "the runner stopped during the run" not in page.text
     assert "data-reply=" not in page.text
+
+
+# A question with markup and quotes, which must reach a page's text, field and box unharmed.
+AWKWARD = 'Is "70%" right, <b>really</b>?'
+
+
+def question_box(page: str) -> str:
+    """What the home page's question box holds, as the browser shows it."""
+    match = re.search(r"<textarea[^>]*>(.*?)</textarea>", page, flags=re.DOTALL)
+    assert match is not None
+    return unescape(match[1])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("done", "cause"),
+    [
+        ({"exit": 1}, "Claude stopped with an error before answering."),
+        ({"exit": 0}, "Claude finished without giving an answer."),
+    ],
+)
+async def test_a_failed_question_says_why_in_plain_words_and_ask_again_submits_it_anew(
+    tmp_path: Path, done: dict[str, int], cause: str
+):
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        failed = run_of(await http.post("/runs", data={"question": AWKWARD}))
+        await runner.post("/runner/claim", json={"agent": "claude"})
+        await runner.post(f"/runner/{failed}/done", json=done)
+        page = (await http.get(f"/runs/{failed}")).text
+        form = re.search(
+            r'<form method="post" action="(/runs)"><input type="hidden" name="question" '
+            r'value="([^"]*)">',
+            page,
+        )
+        assert form is not None
+        again = run_of(await http.post(form[1], data={"question": unescape(form[2])}))
+        claimed = (await runner.post("/runner/claim", json={"agent": "codex"})).json()
+
+    assert "This question did not finish." in page and cause in page
+    assert "exited with status" not in page and "stopped without answering" not in page
+    assert escape(AWKWARD) in page and AWKWARD not in page
+    assert claimed == {"run_id": again, "question": AWKWARD, "agent": "codex"}
+    assert again != failed
+
+
+@pytest.mark.anyio
+async def test_home_offers_a_reply_only_for_a_question_asked_here_whose_agent_waits(
+    tmp_path: Path,
+):
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+        agent(url, CODEX, run_id="scripted") as scripted,
+    ):
+        run_id = run_of(await http.post("/runs", data={"question": E1}))
+        await runner.post("/runner/claim", json={"agent": "claude"})
+        home = None
+        async with agent(url, CLAUDE, run_id=run_id) as client, anyio.create_task_group() as tasks:
+            tasks.start_soon(scripted.call_tool, "ask", SUMMER)
+            tasks.start_soon(client.call_tool, "ask", SUMMER)
+            with anyio.fail_after(10):
+                while len(waiting := (await runner.get("/questions")).json()) < 2:
+                    await anyio.sleep(0.01)
+            home = (await http.get("/")).text
+            # The replies go before the checks, so a failed check cannot leave an ask waiting.
+            for question in waiting:
+                await runner.post(f"/questions/{question['id']}", json={"option": 1})
+
+    assert home is not None
+    cards = re.findall(r'<div class="waitcard" data-card="([^"]*)">.*?<b>(.*?)</b>', home)
+    assert cards == [(run_id, "Claude is waiting for your reply")]
+    assert f'<a href="/runs/{run_id}">Reply</a>' in home
+
+
+@pytest.mark.anyio
+async def test_a_question_the_data_cannot_answer_opens_home_with_its_text_in_the_box(
+    tmp_path: Path,
+):
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        run_id = run_of(await http.post("/runs", data={"question": AWKWARD}))
+        await runner.post("/runner/claim", json={"agent": "codex"})
+        async with agent(url, CODEX, run_id=run_id, question=AWKWARD) as client:
+            arguments = {
+                "sql": ON_TIME_SQL,
+                "text": "The data ends in September.",
+                "declined": True,
+            }
+            structured(await client.call_tool("answer", arguments))
+        await runner.post(f"/runner/{run_id}/done", json={"exit": 0})
+        page = (await http.get(f"/runs/{run_id}")).text
+        (link,) = re.findall(r'href="(/\?again=[^"]*)">Ask a different question</a>', page)
+        again = await http.get(link)
+        unknown = await http.get("/?again=nope")
+
+    assert "Can't answer" in plain(page)
+    assert "Codex says this data can't answer the question." in plain(page)
+    assert link == f"/?again={run_id}"
+    assert question_box(again.text) == AWKWARD
+    assert escape(AWKWARD) in again.text and AWKWARD not in again.text
+    assert question_box(unknown.text) == ""
 
 
 @pytest.mark.anyio

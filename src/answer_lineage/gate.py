@@ -919,14 +919,17 @@ class AskerRoutes:
             return PlainTextResponse("the asker's token is required", status_code=401)
         return self.view_page(request.path_params["run_id"], request.path_params["view"])
 
-    def view_page(self, run_id: str, view: str) -> Response:
-        """The run's view named `view`, asker or reviewer."""
-        render = {"asker": asker_view, "reviewer": reviewer_view}.get(view)
-        if render is None:
+    def view_page(self, run_id: str, view: str, *, asked_here: bool = False) -> Response:
+        """The run's view named `view`, asker or reviewer. `asked_here` marks a run asked from the
+        browser, whose reviewer page links back to its question page."""
+        if view not in ("asker", "reviewer"):
             return PlainTextResponse("the views are asker and reviewer", status_code=404)
         lines = self.gate.run_lines(run_id)
         try:
-            page = render(lines, self.gate.glossary)
+            if view == "asker":
+                page = asker_view(lines, self.gate.glossary)
+            else:
+                page = reviewer_view(lines, self.gate.glossary, asked_here=asked_here)
         except RunNotAnswered as error:
             return PlainTextResponse(str(error), status_code=404)
         return HTMLResponse(page)

@@ -1,30 +1,30 @@
-/* Design tokens for the UI pages: colors, type, spacing. Light only.
-   --ink-3 is for icons, rules and disabled controls only. On white it is 3.35:1, under WCAG AA's
-   4.5:1, so every text the design calls "faint" renders in --ink-2. */
+/* Design tokens for the pages: colours, type, radii. Light only. */
 :root{
   color-scheme: light;
-  --page:#FFFFFF;
-  --canvas:#F6F7F9;
-  --backdrop:#E8EAEE; /* mockup harness only: the page behind the window frame */
-  --surface:#FFFFFF;
-  --surface-2:#F9FAFB;
-  --hover:#F1F3F6;
-  --border:#E2E5EA;
-  --border-strong:#CBD0D8;
-  --ink:#15181E;
-  --ink-2:#5A6270;
-  --ink-3:#868D99;
-  --accent:#2F5AD0;
-  --accent-ink:#2448AE;
-  --accent-soft:#EDF2FD;
-  --on-accent:#FFFFFF;
-  --success:#1D7A46; --success-soft:#E6F4EC; --success-dot:#2E9E5E;
-  --warning:#8A5300; --warning-soft:#FDF2DC; --warning-dot:#D18A0F;
-  --danger:#B42318;  --danger-soft:#FDECEA;  --danger-dot:#D92D20; --danger-line:#F3C6C1;
-  --neutral:#4A5260; --neutral-soft:#EEF0F3; --neutral-dot:#8A919C;
-  --overlay-shadow:0 8px 24px rgba(21,24,30,.10), 0 1px 3px rgba(21,24,30,.06);
-  --sans:"IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --mono:"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --r-surface:6px;
-  --r-control:4px;
+  --app:#f5f6f8;
+  --surface:#fff;
+  --sunk:#f7f8fa;
+  --chip:#f1f3f6;
+  --ink:#17191d;
+  --ink2:#5b616c;
+  --line:#e2e5ea;
+  --line-soft:#eef0f3;
+  --line-strong:#cdd2d9;
+  --acc:#0e7c74;
+  --acc-ink:#0b5f59;
+  --accs:#e3f3f1;
+  --acc-line:#9fd2cc;
+  --num:#dff1ef;
+  --num-hover:#bfe4df;
+  --dot-line:#8a909a;
+  --red:#b42318;
+  --reds:#fdeceb;
+  --red-line:#f3c3bf;
+  --amber:#e0a100;
+  --amber-line:#f0d48a;
+  --green:#1a9e5c;
+  --grey:#8a909a;
+  --ring:#9aa0aa;
+  --sans:Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }

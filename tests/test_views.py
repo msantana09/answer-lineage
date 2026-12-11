@@ -1,0 +1,209 @@
+from collections.abc import Callable, Sequence
+from html import escape
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from answer_lineage.glossary import Glossary, load_glossary
+from answer_lineage.ledger import load_schema
+from answer_lineage.parts import answer_text_html
+from answer_lineage.receipt import envelope
+from answer_lineage.views import asker_view, reviewer_view
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA = load_schema(ROOT / "schema" / "flights.json")
+GLOSSARY = load_glossary(ROOT / "glossary" / "flights.json", SCHEMA)
+
+AT = "2026-12-09T18:24:02.859724+00:00"
+QUESTION_ID = "79109e7334ca4f30bef77eb582264d34"
+ON_TOP = "ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0"
+ROW_FLAG = "The agent cites the asker for this, but not every value it compares with is in it."
+UNUSED = (
+    f"The agent cites question {QUESTION_ID} for flights.Dest, but no condition of the query "
+    "rests on them."
+)
+
+
+def ask(words: str = "June to August 2026", **fields: Any) -> dict[str, Any]:
+    return {
+        "kind": "ask",
+        "agent": "claude",
+        "run_id": "run-1",
+        "at": AT,
+        "question_id": QUESTION_ID,
+        "question": "Which months do you mean by this summer?",
+        "options": ["June to August 2026", "June 21 to September 22, 2026"],
+        "asked_at": AT,
+        "reply": {"option": 1, "words": words},
+        **fields,
+    }
+
+
+def answer(**fields: Any) -> dict[str, Any]:
+    """An answer line as `Gate._record` writes it: 71.4% in the result, 70% not, 15 noted; one
+    certified assumption, one that cites the reply with a flag, and a flag about the query."""
+    return {
+        "kind": "answer",
+        "agent": "claude",
+        "run_id": "run-1",
+        "at": AT,
+        "question": "Were 70 percent of flights on time this summer?",
+        "sql": f"SELECT AVG(CASE WHEN {ON_TOP} THEN 1.0 ELSE 0 END) AS rate FROM flights "
+        "WHERE Month IN (6, 7, 8)",
+        "text": "No: 71.4% were on time, not 70%, counting 15 minutes late as late.",
+        "measure": "On-time rate",
+        "declined": False,
+        "based_on": [{"question_id": QUESTION_ID, "columns": ["Month"]}],
+        "row_count": 1,
+        "answer": envelope([{"rate": 0.714}]),
+        "prose": [
+            {"written": "71.4%", "matched": True, "also_in": []},
+            {"written": "70%", "matched": False, "also_in": ["question"]},
+            {"written": "15", "matched": False, "also_in": ["measure definition"]},
+        ],
+        "comparison": {
+            "measure": "On-time rate",
+            "assumptions": [
+                {
+                    "part": "rate: on top",
+                    "sql": ON_TOP,
+                    "columns": ["ArrDel15", "Cancelled", "Diverted"],
+                    "tag": "certified",
+                    "question_id": None,
+                    "flags": [],
+                    "notes": [],
+                },
+                {
+                    "part": "period",
+                    "sql": "Month IN (6, 7, 8)",
+                    "columns": ["Month"],
+                    "tag": "you said, not confirmed",
+                    "question_id": QUESTION_ID,
+                    "flags": [ROW_FLAG],
+                    "notes": [],
+                },
+            ],
+            "flags": [UNUSED],
+        },
+        **fields,
+    }
+
+
+def test_each_flag_sits_in_the_row_it_concerns_and_query_wide_ones_under_the_measure() -> None:
+    page = reviewer_view([ask(), answer()], GLOSSARY)
+
+    table = page.split('<table class="data">')[1].split("</table>")[0]
+    on_top, period = (row for row in table.split("<tr>") if "</td>" in row)
+    assert ON_TOP in on_top and 'class="flag"' not in on_top
+    assert "Month IN (6, 7, 8)" in period and ROW_FLAG in period
+    under_measure = page.index("reply to “Which months do you mean by this summer?”")
+    assert page.index("Measure: On-time rate, certified") < under_measure
+    assert under_measure < page.index('<table class="data">')
+    section = page.split("<h2>Asked, defined, executed</h2>")[1].split("</section>")[0]
+    assert QUESTION_ID not in section
+
+
+def test_the_header_counts_flags_and_numbers_not_in_the_result_apart() -> None:
+    page = reviewer_view([ask(), answer()], GLOSSARY)
+
+    assert '<p class="counts">2 flags · 1 number not in the result</p>' in page
+
+
+def test_only_a_run_asked_in_the_browser_links_back_to_its_question_page() -> None:
+    assert "← The question" not in reviewer_view([ask(), answer()], GLOSSARY)
+    assert "← The question" in reviewer_view([ask(), answer()], GLOSSARY, asked_here=True)
+
+
+def test_a_declined_run_shows_its_text_and_evidence_before_what_was_asked() -> None:
+    declined = answer(
+        declined=True,
+        text="The data ends in September, so it cannot say.",
+        prose=[],
+        comparison={"measure": None, "assumptions": [], "flags": []},
+    )
+    page = reviewer_view([ask(), declined], GLOSSARY)
+
+    order = [
+        "The data ends in September, so it cannot say.",
+        "<h2>Result</h2>",
+        "<h2>Final query</h2>",
+        "<h2>Asked</h2>",
+        "<h2>Asked, defined, executed</h2>",
+    ]
+    assert [page.index(block) for block in order] == sorted(page.index(block) for block in order)
+    assert '<p class="counts">No flags</p>' in page
+
+
+HOSTILE = '<img src=x onerror="alert(1)">'
+
+
+@pytest.mark.parametrize("view", [asker_view, reviewer_view])
+def test_every_value_from_a_person_an_agent_or_the_dataset_is_escaped(
+    view: Callable[[Sequence[dict[str, Any]], Glossary], str],
+) -> None:
+    run = {"agent": "claude", "run_id": HOSTILE, "at": AT}
+    lines: list[dict[str, Any]] = [
+        {"kind": "search", **run, "words": HOSTILE, "entries": ["On-time rate"]},
+        {"kind": "lookup", **run, "subject": HOSTILE, "resolved": None, "rows": []},
+        {
+            "kind": "query",
+            **run,
+            "row_count": 1,
+            "answer": envelope([{HOSTILE: HOSTILE}]),
+            "receipt": {"question": HOSTILE, "sql": HOSTILE},
+        },
+        ask(words=HOSTILE, question=HOSTILE, options=[HOSTILE], run_id=HOSTILE),
+        answer(
+            run_id=HOSTILE,
+            question=HOSTILE,
+            sql=HOSTILE,
+            text=HOSTILE,
+            prose=[],
+            answer=envelope([{HOSTILE: HOSTILE}]),
+            comparison={
+                "measure": None,
+                "assumptions": [
+                    {
+                        "part": "filter",
+                        "sql": HOSTILE,
+                        "columns": [HOSTILE],
+                        "tag": "you said",
+                        "question_id": QUESTION_ID,
+                        "flags": [HOSTILE],
+                        "notes": [HOSTILE],
+                    }
+                ],
+                "flags": [HOSTILE, f"The agent cites question {QUESTION_ID} for x."],
+            },
+        ),
+    ]
+    page = view(lines, GLOSSARY)
+
+    assert HOSTILE not in page
+    assert escape(HOSTILE) in page
+
+
+def test_the_answer_shows_its_formatting_with_each_number_still_marked() -> None:
+    text = (
+        "**About 71.4%** were on time.\n\n"
+        "- June: 70.2%\n"
+        "| Month | Flights |\n"
+        "|---|---|\n"
+        "| July | 690,100 |\n"
+        "<b>raw</b>"
+    )
+    prose = [
+        {"written": "71.4%", "matched": True, "also_in": []},
+        {"written": "70.2%", "matched": False, "also_in": []},
+        {"written": "690,100", "matched": True, "also_in": []},
+    ]
+
+    html = answer_text_html(text, prose)
+
+    assert '<p><strong>About <button type="button" class="n" data-num="0"' in html
+    assert '<li>June: <span class="d">70.2%</span></li>' in html
+    assert "<tr><th>Month</th><th>Flights</th></tr>" in html
+    assert '<td><button type="button" class="n" data-num="2"' in html
+    assert "|---|" not in html
+    assert "&lt;b&gt;raw&lt;/b&gt;" in html

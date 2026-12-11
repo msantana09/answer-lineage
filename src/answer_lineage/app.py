@@ -5,16 +5,24 @@ and an agent has no tool that sends a request to it other than its MCP connectio
 changes something (asking, replying) is refused unless its Origin is the gate's own, so a page of
 another site open in the same browser can do neither. The pages reach only the runs asked here.
 
-- `GET /`: a question box, and every question asked here, newest first, with the agent that took
-  it and where its run stands; its script reads `GET /api/runs/{run id}` every 2 seconds for each
-  run still going and swaps in its new status and agent.
-- `POST /runs`: holds a question for the runner and opens its page.
-- `GET /runs/{run id}`: the run's page: what the agent has done so far, the question it is waiting
-  on you for, with its options and a box for your own words, and at the end the asker view, or
-  why the run failed. Its script reads `GET /api/runs/{run id}` every 2 seconds and reloads the
-  page when the run's state changes, and sends a reply to
-  `POST /api/runs/{run id}/questions/{question id}`.
-- `GET /runs/{run id}/views/asker` and `/views/reviewer`: the run's two views.
+- `GET /`: the question box with the data's coverage, a card for each question whose agent waits
+  for a reply, and every question asked here, newest first, with its status and when it was
+  asked; with none yet, example questions that fill the box. `GET /?again={run id}` fills the box
+  with that run's question. Its script reads `GET /api/runs/{run id}` every 2 seconds for each
+  question still going and swaps in its new status, adding or removing its waiting card.
+- `POST /runs`: holds a question for the runner and opens its page; an empty question gets the
+  home page back with an error and status 400.
+- `GET /runs/{run id}`: the question as a conversation: the question, each step the agent took,
+  each question it asked you with your reply, and at the end its answer with the numbers checked
+  against the final query's result highlighted, the question it is waiting on you for with its
+  options, or why it did not finish with a button that asks it again. The bottom bar follows the
+  state: a box for your own words while the agent waits, else a link home. A details panel holds
+  what the answer rests on, the numbers and every step with its technical detail. Its script
+  reads `GET /api/runs/{run id}?lines={n}` every 2 seconds while the question is live, reloads the
+  page when its status or waiting question changes, swaps in the steps when their number differs
+  from `n`, and sends a reply to `POST /api/runs/{run id}/questions/{question id}`.
+- `GET /runs/{run id}/views/asker` and `/views/reviewer`: the run's two views; the question page
+  links the reviewer view from an answered or declined run.
 - `POST /runner/claim` and `POST /runner/{run id}/done`: scripts/serve_ui_runs.sh, holding the
   asker's token, takes the oldest question no runner has taken for the agent it runs
   (`{"agent": "claude"}` or `"codex"`; 204 when there is none) and reports how its agent exited
@@ -28,7 +36,6 @@ little script; they load nothing from elsewhere.
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,6 +50,21 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
+from answer_lineage.asking import Question
+from answer_lineage.glossary import Glossary
+from answer_lineage.parts import (
+    STATUS_WORDS,
+    Line,
+    answer_text_html,
+    check_line,
+    numbers_html,
+    rests_html,
+    status_html,
+    step_summary,
+    steps_html,
+    tags_html,
+    time_html,
+)
 from answer_lineage.submissions import NotRunning, Submission
 from answer_lineage.views import AGENT_NAMES
 
@@ -57,156 +79,211 @@ _KIT = "".join(
     (_STYLE_DIR / name).read_text(encoding="utf-8") for name in ("tokens.css", "app.css")
 )
 
-_STYLE = """
-.col{width:100%;max-width:880px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
-.topbar .brand{color:var(--ink)}
-.topbar .brand:hover{text-decoration:none}
-.field{display:block;width:100%;min-height:76px;padding:8px 10px;resize:vertical;
-  border:1px solid var(--border-strong);border-radius:var(--r-control);background:var(--surface);
-  font:inherit;font-size:14px;color:var(--ink)}
-.field::placeholder{color:var(--ink-2)}
-.field:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.ask-row{display:flex;justify-content:flex-end}
-.opts{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
-.opts .btn{height:auto;min-height:30px;padding:5px 12px;white-space:normal;text-align:left}
-.reply{display:flex;gap:8px}
-.reply .input{flex:1;width:auto}
-.answer-frame{display:block;width:100%;min-height:320px;border:1px solid var(--border);
-  border-radius:var(--r-surface);background:var(--surface)}
-.trail li{color:var(--ink);align-items:flex-start;gap:12px}
-.trail time{flex:none;width:76px;font-size:12px;color:var(--ink-2);
-  font-variant-numeric:tabular-nums;padding-top:1px}
-.trail code{font-size:12px}
-.trail li.now{color:var(--ink-2);font-weight:400;align-items:center}
-.hd-card .title .meta{align-self:center}
-.tbl.runs{table-layout:fixed}
-.tbl td a{color:var(--ink);font-weight:500}
-.tbl time{white-space:nowrap}
-"""
+COVERAGE = (
+    "Data: US airline flights, January 2025 to September 2026. Nothing live, no passenger counts."
+)
+"""What the data holds, shown under the question box and on a question the data can't answer. It
+changes when the data is reloaded."""
+_EXAMPLES = (
+    "Someone said only about 70 percent of flights were on time this summer. Is that right?",
+    "How's Delta doing compared to last year?",
+    "What was the on-time rate last quarter?",
+    "How many flights got cancelled last month?",
+)
+_PLACEHOLDER = "What share of flights arrived on time last summer?"
 
 _SCRIPT = """
-(function () {
-  function localize(root) {
-    root.querySelectorAll('time[datetime]').forEach(function (t) {
-      var d = new Date(t.getAttribute('datetime'));
-      if (isNaN(d)) return;
-      t.textContent = t.hasAttribute('data-day')
-        ? d.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})
-        : d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
-    });
-  }
+(() => {
+  const LIVE = ['queued', 'working', 'waiting'];
+  const FORMS = {
+    minute: {hour: '2-digit', minute: '2-digit'},
+    second: {hour: '2-digit', minute: '2-digit', second: '2-digit'},
+    day: {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'},
+  };
+  const localize = (root) => root.querySelectorAll('time[data-form]').forEach((t) => {
+    const at = new Date(t.getAttribute('datetime'));
+    const form = FORMS[t.dataset.form];
+    if (!isNaN(at) && form) t.textContent = at.toLocaleString([], form);
+  });
   localize(document);
-  var LIVE = ['queued', 'working', 'waiting'];
-  function state(id) {
-    return fetch('/api/runs/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (r) {
-      return r.ok ? r.json() : null;
-    });
-  }
-  var asking = document.querySelector('form[action="/runs"]');
+  const state = (id, query) =>
+    fetch('/api/runs/' + encodeURIComponent(id) + (query || ''), {cache: 'no-store'})
+      .then((r) => (r.ok ? r.json() : null));
+
+  // Home: the question box, the examples and each live question's status.
+  const asking = document.querySelector('form.ask');
   if (asking) {
-    asking.addEventListener('submit', function () {
-      asking.querySelector('button[type=submit]').disabled = true;
-    });
-    window.addEventListener('pageshow', function () {
-      asking.querySelector('button[type=submit]').disabled = false;
-    });
+    const box = asking.querySelector('textarea');
+    const go = asking.querySelector('.go');
+    asking.addEventListener('submit', () => { go.disabled = true; });
+    window.addEventListener('pageshow', () => { go.disabled = false; });
+    document.querySelectorAll('[data-fill]').forEach((b) => b.addEventListener('click', () => {
+      box.value = b.dataset.fill;
+      box.focus();
+    }));
   }
-  function pollRows() {
-    var live = Array.prototype.filter.call(document.querySelectorAll('[data-row]'), function (td) {
-      return LIVE.indexOf(td.getAttribute('data-status')) >= 0;
-    });
+  const cards = document.getElementById('waiting');
+  const card = (row, agent) => {
+    const shown = document.createElement('div');
+    shown.className = 'waitcard';
+    shown.dataset.card = row.dataset.run;
+    const text = document.createElement('div');
+    const lead = document.createElement('b');
+    lead.textContent = agent + ' is waiting for your reply';
+    text.append(lead, document.createElement('br'), row.querySelector('.q').textContent);
+    const link = document.createElement('a');
+    link.href = row.getAttribute('href');
+    link.textContent = 'Reply';
+    shown.append(text, link);
+    return shown;
+  };
+  const pollRows = () => {
+    const live = Array.from(document.querySelectorAll('.list a[data-run]'))
+      .filter((row) => LIVE.includes(row.dataset.status));
     if (!live.length) return;
-    Promise.all(live.map(function (td) {
-      return state(td.getAttribute('data-row')).then(function (s) {
-        if (s && s.status !== td.getAttribute('data-status')) {
-          td.innerHTML = s.badge;
-          td.setAttribute('data-status', s.status);
-          td.previousElementSibling.textContent = s.agent || '';
-        }
-      }, function () {});
-    })).then(function () { setTimeout(pollRows, 2000); });
-  }
-  setTimeout(pollRows, 2000);
-  var run = document.querySelector('[data-run]');
-  if (!run) return;
-  var id = run.getAttribute('data-run');
-  var status = run.getAttribute('data-status');
-  var waiting = run.getAttribute('data-waiting') || '';
-  var frame = document.querySelector('iframe.answer-frame');
-  if (frame) {
-    var fit = function () {
-      try {
-        var border = frame.offsetHeight - frame.clientHeight;
-        var content = frame.contentDocument.documentElement.offsetHeight;
-        frame.style.height = content + border + 'px';
-      } catch (e) {}
-    };
-    frame.addEventListener('load', fit);
-    window.addEventListener('resize', fit);
-    fit();
-  }
-  var trail = document.getElementById('trail');
-  function poll() {
-    state(id).then(function (s) {
-      var changed = s && (s.status !== status || (s.waiting || '') !== waiting);
-      if (changed) { location.reload(); return; }
-      if (s && trail) { trail.innerHTML = s.trail; localize(trail); }
-      setTimeout(poll, 2000);
-    }, function () { setTimeout(poll, 2000); });
-  }
-  if (LIVE.indexOf(status) >= 0) setTimeout(poll, 2000);
-  var ask = document.querySelector('[data-reply]');
-  if (!ask) return;
-  var error = ask.querySelector('.alert');
-  function enable(on) {
-    ask.querySelectorAll('button').forEach(function (b) { b.disabled = !on; });
-  }
-  function fail(text) {
-    error.querySelector('p').textContent = text;
+    Promise.all(live.map((row) => state(row.dataset.run).then((s) => {
+      if (!s || s.status === row.dataset.status) return;
+      row.dataset.status = s.status;
+      const st = row.querySelector('.st');
+      st.className = 'st ' + s.status;
+      st.textContent = s.label;
+      row.classList.toggle('new', s.status === 'waiting');
+      const shown = Array.from(cards.children).find((c) => c.dataset.card === row.dataset.run);
+      if (s.status !== 'waiting') { if (shown) shown.remove(); }
+      else if (!shown) cards.append(card(row, s.agent));
+    }, () => {}))).then(() => setTimeout(pollRows, 2000));
+  };
+  if (cards) setTimeout(pollRows, 2000);
+
+  // A question's page.
+  const main = document.querySelector('.main[data-run]');
+  if (!main) return;
+  const id = main.dataset.run;
+  const status = main.dataset.status;
+  const waiting = main.dataset.waiting;
+  let lines = main.dataset.lines;
+  const thread = document.getElementById('thread');
+  const steps = document.getElementById('steps');
+  const panel = document.getElementById('panel');
+  const toggle = document.querySelector('[data-toggle]');
+  const toBottom = () => { thread.parentElement.scrollTop = thread.parentElement.scrollHeight; };
+  toBottom();
+
+  const clearHits = () => {
+    panel.querySelectorAll('tr.hit').forEach((tr) => tr.classList.remove('hit'));
+  };
+  const setOpen = (open) => {
+    main.classList.toggle('open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    if (!open) clearHits();
+  };
+  const goTo = (target) => {
+    const el = document.getElementById(target);
+    if (!el) return;
+    const top = el.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+    panel.scrollTo({top: top + panel.scrollTop - 12, behavior: 'smooth'});
+    const section = el.closest('section') || el;
+    section.classList.add('flash');
+    setTimeout(() => section.classList.remove('flash'), 900);
+  };
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-toggle],[data-close],[data-go],.n[data-num]');
+    if (!t) return;
+    if (t.hasAttribute('data-toggle')) { setOpen(!main.classList.contains('open')); return; }
+    if (t.hasAttribute('data-close')) { setOpen(false); return; }
+    clearHits();
+    setOpen(true);
+    if (t.dataset.num !== undefined) {
+      const row = document.getElementById('num-' + t.dataset.num);
+      if (row) row.classList.add('hit');
+      goTo('num-' + t.dataset.num);
+    } else if (t.dataset.go !== 'top') {
+      goTo('sec-' + t.dataset.go);
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && main.classList.contains('open')) { setOpen(false); toggle.focus(); }
+  });
+
+  const since = Date.parse(main.dataset.since);
+  const tick = () => {
+    const shown = thread.querySelector('[data-elapsed]');
+    if (!shown || isNaN(since)) return;
+    const s = Math.max(0, Math.floor((Date.now() - since) / 1000));
+    shown.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  };
+  if (status === 'queued') { tick(); setInterval(tick, 1000); }
+
+  const poll = () => state(id, '?lines=' + lines).then((s) => {
+    if (s && (s.status !== status || (s.waiting || '') !== waiting)) { location.reload(); return; }
+    if (s && s.thread !== undefined) {
+      const open = Array.from(steps.querySelectorAll('details'), (d) => d.open);
+      lines = String(s.lines);
+      thread.innerHTML = s.thread;
+      steps.innerHTML = s.steps;
+      steps.querySelectorAll('details').forEach((d, i) => { d.open = Boolean(open[i]); });
+      localize(thread);
+      localize(steps);
+      tick();
+      toBottom();
+    }
+    setTimeout(poll, 2000);
+  }, () => setTimeout(poll, 2000));
+  if (LIVE.includes(status)) setTimeout(poll, 2000);
+
+  // Replying to the question the agent waits on.
+  const words = document.querySelector('form[data-words]');
+  if (!words) return;
+  const input = words.querySelector('input');
+  const sendButton = words.querySelector('.send');
+  const enable = (on) => {
+    document.querySelectorAll('[data-option]').forEach((b) => { b.disabled = !on; });
+    input.disabled = !on;
+    sendButton.disabled = !on;
+  };
+  const fail = (text) => {
+    const error = document.getElementById('reply-error');
+    error.textContent = 'The reply was not sent. ' + text;
     error.hidden = false;
     enable(true);
-  }
-  function send(body) {
+  };
+  const send = (body, said) => {
+    const asked = document.querySelector('[data-reply]');
+    if (!asked) return;
+    document.getElementById('reply-error').hidden = true;
     enable(false);
-    fetch(ask.getAttribute('data-reply'), {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
-    }).then(function (r) {
-      if (r.ok) { ask.hidden = true; return; }
+    fetch(asked.dataset.reply, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    }).then((r) => {
+      if (r.ok) {
+        const mine = document.createElement('div');
+        mine.className = 'me';
+        mine.textContent = said;
+        thread.append(mine);
+        input.value = '';
+        toBottom();
+        return;
+      }
       if (r.status === 404) {
-        fail(ask.getAttribute('data-agent') + ' is no longer waiting on this question.');
+        fail(asked.dataset.agent + ' is no longer waiting on this question.');
         return;
       }
       return r.text().then(fail);
-    }, function () {
-      fail('The gate did not answer. Check that it is running, then send again.');
+    }, () => {
+      fail('Check your connection and send it again.');
     });
-  }
-  ask.querySelectorAll('[data-option]').forEach(function (b) {
-    b.addEventListener('click', function () {
-      send({option: Number(b.getAttribute('data-option'))});
-    });
+  };
+  document.addEventListener('click', (e) => {
+    const option = e.target.closest('[data-option]');
+    if (!option || option.disabled) return;
+    send({option: Number(option.dataset.option)}, option.textContent);
   });
-  ask.querySelector('form').addEventListener('submit', function (e) {
+  words.addEventListener('submit', (e) => {
     e.preventDefault();
-    send({words: ask.querySelector('input[name=words]').value});
+    send({words: input.value}, input.value);
   });
 })();
 """
-
-_ICONS = """<svg class="sprite" aria-hidden="true" focusable="false">
-<symbol id="i-chev" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
-<symbol id="i-alert" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/>
-<path d="M8 5v3.6M8 10.8v.1"/></symbol>
-</svg>"""
-
-_MARK = (
-    '<svg class="mark" viewBox="0 0 22 22" aria-hidden="true"><rect width="22" height="22" rx="5"/>'
-    '<path d="M6.5 8h9M6.5 11.5h9M6.5 15h5"/></svg>'
-)
-
-
-def _icon(name: str) -> str:
-    return f'<svg class="ic" aria-hidden="true"><use href="#i-{name}"/></svg>'
 
 
 @dataclass(frozen=True)
@@ -215,14 +292,13 @@ class Status:
 
     key: str
     """queued, working, waiting, answered, declined or failed."""
-    label: str
-    tone: str
-    """The badge's tone: success, warning, danger, or empty for grey."""
     reason: str | None = None
-    """Why a failed run failed."""
+    """Why a failed run failed, as the runner or the gate recorded it."""
+    cause: str | None = None
+    """Why a failed run failed, in the asker's words."""
 
-    def badge(self) -> str:
-        return f'<span class="badge {self.tone}"><span class="dot"></span>{self.label}</span>'
+    def html(self) -> str:
+        return status_html(self.key, STATUS_WORDS[self.key])
 
 
 def agent_name(agent: str | None) -> str:
@@ -235,95 +311,276 @@ def run_status(submission: Submission, lines: Sequence[Mapping[str, Any]], waiti
 
     A done run that recorded an answer is answered, or declined when its last answer declines,
     whatever the agent's exit status and even when the runner or a gate restart ended it; one that
-    recorded none failed."""
+    recorded none failed: the runner stopped or the gate restarted during it, its agent finished
+    without answering, or its agent exited with an error."""
     if not submission.claimed:
-        return Status("queued", "Queued", "")
+        return Status("queued")
     if not submission.done:
-        if waiting:
-            return Status("waiting", "Waiting for you", "warning")
-        return Status("working", "Working", "")
+        return Status("waiting" if waiting else "working")
     answers = [line for line in lines if line["kind"] == "answer"]
     if answers:
-        if answers[-1].get("declined", False):
-            return Status("declined", "Declined", "")
-        return Status("answered", "Answered", "success")
+        return Status("declined" if answers[-1].get("declined", False) else "answered")
     if submission.reason is not None:
-        return Status("failed", "Failed", "danger", submission.reason)
+        return Status("failed", submission.reason, "The service stopped while this was running.")
     agent = agent_name(submission.agent)
     if submission.exit == 0:
-        return Status("failed", "Failed", "danger", f"{agent} stopped without answering")
-    return Status("failed", "Failed", "danger", f"{agent} exited with status {submission.exit}")
+        return Status(
+            "failed",
+            f"{agent} stopped without answering",
+            f"{agent} finished without giving an answer.",
+        )
+    return Status(
+        "failed",
+        f"{agent} exited with status {submission.exit}",
+        f"{agent} stopped with an error before answering.",
+    )
 
 
-def _time(at: str, day: bool = False) -> str:
-    """A time element the page's script rewrites in the reader's own time zone; UTC until then."""
-    try:
-        moment = datetime.fromisoformat(at)
-    except ValueError:
-        return escape(at)
-    shown = moment.strftime("%d %b %H:%M UTC" if day else "%H:%M:%S UTC")
-    return f'<time datetime="{escape(at)}"{" data-day" if day else ""}>{shown}</time>'
+@dataclass(frozen=True)
+class _Run:
+    """A run asked here, with its receipt lines and the question it waits on, if any."""
+
+    submission: Submission
+    lines: list[dict[str, Any]]
+    asked: Question | None
+    status: Status
+    agent: str
+    """The agent's name as pages show it; empty until a runner takes the run."""
+
+    @property
+    def final(self) -> Line | None:
+        """The run's answer: its last answer line, once the run ended on one."""
+        if self.status.key not in ("answered", "declined"):
+            return None
+        return [line for line in self.lines if line["kind"] == "answer"][-1]
 
 
-def _trail_text(line: Mapping[str, Any]) -> str:
-    kind = line["kind"]
-    if kind == "search":
-        found = ", ".join(line["entries"])
-        result = f"found {escape(found)}" if found else "nothing found"
-        return f"Searched the glossary for “{escape(line['words'])}”: {result}"
-    if kind == "lookup":
-        return f"Looked up <code>{escape(line['subject'])}</code>"
-    if kind == "ask":
-        question, reply = escape(line["question"]), escape(line["reply"]["words"])
-        return f"Asked you “{question}”: you said “{reply}”"
-    if kind == "query":
-        purpose = (line.get("receipt") or {}).get("question") or "no purpose given"
-        rows = line["row_count"]
-        return f"Ran a query: {escape(purpose)} ({rows} row{'' if rows == 1 else 's'})"
-    if kind == "answer":
-        if line.get("declined", False):
-            return "Declined: says the data cannot answer the question"
-        return "Wrote the answer"
-    return escape(kind)
+def _sys(text: str, at: str | None = None, css: str = "") -> str:
+    """A step line in the thread: its time when given, then what happened."""
+    when = f"{time_html(at)} · " if at is not None else ""
+    return f'<div class="sys{" " + css if css else ""}"><span>{when}{text}</span></div>'
 
 
-def trail_html(lines: Sequence[Mapping[str, Any]], status: Status, agent: str | None) -> str:
-    """The run's steps as list items, with a last item saying what is going on while it runs."""
-    items = [f"<li>{_time(line['at'])}<span>{_trail_text(line)}</span></li>" for line in lines]
-    now = {
-        "queued": "Waiting for the runner to start it",
-        "working": f"{agent_name(agent)} is working",
-        "waiting": "Waiting for your reply",
-    }.get(status.key)
-    if now is not None:
-        items.append(f'<li class="now"><span class="pend"></span><span>{now}</span></li>')
-    elif not items:
-        items.append('<li class="now"><span>It made no call to the gate.</span></li>')
+def _bot(agent: str, body: str, css: str = "", attributes: str = "") -> str:
+    return (
+        f'<div class="bot{" " + css if css else ""}"{attributes}>'
+        f'<div class="from">{escape(agent)}</div>{body}</div>'
+    )
+
+
+def _together(steps: Sequence[Line], glossary: Glossary, agent: str) -> str:
+    """Steps between two messages of an ended run, said in one line: what was done, how often."""
+    said: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for line in steps:
+        kind = "replaced" if line["kind"] == "answer" else line["kind"]
+        counts[kind] = counts.get(kind, 0) + 1
+        if kind not in said:
+            first = step_summary(line, glossary, agent, replaced=kind == "replaced")
+            said[kind] = first[:1].lower() + first[1:]
+    phrases = []
+    for kind, n in counts.items():
+        if n == 1:
+            phrases.append(
+                {"search": "searched the glossary", "query": "ran a query"}.get(kind, said[kind])
+            )
+        else:
+            phrases.append(
+                {
+                    "search": f"searched the glossary {n} times",
+                    "lookup": f"looked up {n} things",
+                    "query": f"ran {n} queries",
+                    "replaced": f"wrote {n} answers it later replaced",
+                }.get(kind, said[kind])
+            )
+    text = " · ".join(phrases)
+    return _sys(text[:1].upper() + text[1:])
+
+
+def _answer(run: _Run, final: Line) -> str:
+    """The run's answer as the agent's message, its numbers marked, with what it rests on."""
+    agent = run.agent
+    views = f"/runs/{escape(run.submission.run_id)}/views"
+    declined = run.status.key == "declined"
+    lead = (
+        f'<div class="lead">{escape(agent)} says this data can\'t answer the question.</div>'
+        if declined
+        else ""
+    )
+    coverage = f'<p class="note">{COVERAGE}</p>' if declined else ""
+    body = (
+        f"{lead}{answer_text_html(final['text'], final['prose'])}"
+        f"{check_line(final['prose'], agent)}{coverage}"
+        f"{tags_html(final, run.lines, agent)}"
+        '<div class="acts"><button type="button" class="btn" data-go="top">Details</button>'
+        f'<a class="btn" href="{views}/reviewer">Review</a></div>'
+    )
+    return _bot(agent, body)
+
+
+def _failed(run: _Run) -> str:
+    body = (
+        '<div class="lead">This question did not finish.</div>'
+        f"{escape(run.status.cause or '')}"
+        '<div class="acts"><form method="post" action="/runs">'
+        f'<input type="hidden" name="question" value="{escape(run.submission.question)}">'
+        '<button type="submit" class="btn pri">Ask again</button></form>'
+        '<button type="button" class="btn" data-go="top">Details</button></div>'
+    )
+    return f'<div class="bot bad"><div class="from">Something went wrong</div>{body}</div>'
+
+
+def _waiting_on(run: _Run, asked: Question) -> str:
+    """The question the agent waits on, with its options as buttons; the reply goes to the
+    route in `data-reply`."""
+    reply = f"/api/runs/{escape(run.submission.run_id)}/questions/{escape(asked.id)}"
+    chips = "".join(
+        f'<button type="button" class="chip" data-option="{number}">{escape(option)}</button>'
+        for number, option in enumerate(asked.options, start=1)
+    )
+    body = escape(asked.question) + (f'<div class="chips">{chips}</div>' if chips else "")
+    attributes = f' data-reply="{reply}" data-agent="{escape(run.agent)}"'
+    return (
+        _bot(run.agent, body, attributes=attributes)
+        + '<p class="alert" role="alert" id="reply-error" hidden></p>'
+    )
+
+
+def _thread(run: _Run, glossary: Glossary) -> str:
+    """The conversation: the question, each step, each question the agent asked with the reply,
+    then the answer, the question waiting on the asker, why it did not finish or what is going on.
+    An ended run says the steps between two messages in one line; a live or failed one shows each
+    step with its time."""
+    items = [f'<div class="me">{escape(run.submission.question)}</div>']
+    final = run.final
+    answers = [line for line in run.lines if line["kind"] == "answer"]
+    last = answers[-1] if answers else None
+    pending: list[Line] = []
+
+    def flush() -> None:
+        if final is not None:
+            if pending:
+                items.append(_together(pending, glossary, run.agent))
+        else:
+            for line in pending:
+                replaced = line["kind"] == "answer" and line is not last
+                items.append(
+                    _sys(step_summary(line, glossary, run.agent, replaced=replaced), line["at"])
+                )
+        pending.clear()
+
+    for line in run.lines:
+        if line["kind"] == "ask":
+            flush()
+            items.append(_bot(run.agent, escape(line["question"])))
+            items.append(f'<div class="me">{escape(line["reply"]["words"])}</div>')
+        elif line is final:
+            flush()
+            items.append(_answer(run, line))
+        else:
+            pending.append(line)
+    flush()
+    key = run.status.key
+    if key == "queued":
+        items.append(_sys("Not picked up yet · <span data-elapsed>0:00</span>", css="idle"))
+    elif key == "working":
+        dots = '<span class="dots" aria-label="working"><i></i><i></i><i></i></span>'
+        items.append(_sys(f"{escape(run.agent)} is working {dots}", css="live"))
+    elif key == "waiting" and run.asked is not None:
+        items.append(_waiting_on(run, run.asked))
+    elif key == "failed":
+        items.append(_failed(run))
     return "".join(items)
 
 
-def _page(title: str, body: str, crumb: str | None = None) -> HTMLResponse:
-    trail = (
-        f'<a href="/">Questions</a>{_icon("chev")}<b>{escape(crumb)}</b>'
-        if crumb is not None
-        else "<b>Questions</b>"
+def _composer(run: _Run) -> str:
+    """The bottom bar: a box for the asker's own words while the agent waits on them, a link
+    home once the question has ended."""
+    key = run.status.key
+    run_id = escape(run.submission.run_id)
+    if key in ("queued", "working"):
+        placeholder = (
+            "Not started yet" if key == "queued" else f"{escape(run.agent)} is working on it"
+        )
+        return (
+            f'<div><input disabled placeholder="{placeholder}" aria-label="Your answer">'
+            '<button type="button" class="send" disabled>Send</button></div>'
+        )
+    if key == "waiting":
+        return (
+            '<form data-words><input name="words" required autocomplete="off" '
+            'placeholder="Or answer in your own words" aria-label="Your answer">'
+            '<button type="submit" class="send">Send</button></form>'
+        )
+    if key == "declined":
+        return f'<div><a class="newq" href="/?again={run_id}">Ask a different question</a></div>'
+    return '<div><a class="newq" href="/">Ask another question</a></div>'
+
+
+def _steps(run: _Run, glossary: Glossary) -> str:
+    """The body of "What <agent> did": every step, opening in place to its detail."""
+    if run.lines:
+        return (
+            '<p class="hint">Open a step for the technical detail.</p>'
+            f"{steps_html(run.lines, glossary, run.agent)}"
+        )
+    empty = {
+        "queued": "Nothing yet: the question hasn't been picked up.",
+        "failed": "It stopped before its first step.",
+    }.get(run.status.key, "Nothing yet.")
+    return f'<p class="empty">{empty}</p>'
+
+
+def _panel(run: _Run, glossary: Glossary) -> str:
+    """The details panel: where the question stands, what the answer rests on, its numbers and
+    every step."""
+    final = run.final
+    agent = run.agent
+    if final is not None:
+        rests = rests_html(final, run.lines, glossary, agent)
+        numbers = numbers_html(final["prose"], agent)
+    else:
+        none = (
+            "No answer: the question did not finish."
+            if run.status.key == "failed"
+            else "Shows once there is an answer."
+        )
+        rests = numbers = f'<p class="empty">{none}</p>'
+    named = f"<span>{escape(agent)}</span>" if agent else ""
+    review = (
+        '<div class="pfoot">'
+        f'<a class="btn" href="/runs/{escape(run.submission.run_id)}/views/reviewer">Review</a>'
+        "</div>"
+        if final is not None
+        else ""
     )
-    home = f'<a class="brand" href="/">{_MARK}<span>answer-lineage</span></a>'
+    did = f"What {escape(agent)} did" if agent else "Steps"
+    return (
+        '<aside class="panel" id="panel" aria-label="Details"><div>'
+        '<div class="ph"><h2>Details</h2>'
+        '<button type="button" class="x" data-close aria-label="Close details">×</button></div>'
+        f'<div class="meta">{run.status.html()}'
+        f"<span>Asked {time_html(run.submission.submitted_at)}</span>{named}</div>"
+        f'<section id="sec-rests"><h3>What this answer rests on</h3>{rests}</section>'
+        f'<section id="sec-nums"><h3>The numbers</h3>{numbers}</section>'
+        f'<section id="sec-steps"><h3>{did}</h3><div id="steps">{_steps(run, glossary)}</div>'
+        f"</section>{review}</div></aside>"
+    )
+
+
+def _page(title: str, top: str, main: str) -> HTMLResponse:
     return HTMLResponse(
         '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="color-scheme" content="light">'
-        f"<title>{escape(title)}</title><style>{_KIT}{_STYLE}</style></head>"
-        f'<body>{_ICONS}<div class="app"><header class="topbar"><div class="crumb">{home}'
-        f"{_icon('chev')}{trail}</div></header>"
-        f'<main class="a-content"><div class="col">{body}</div></main></div>'
+        f"<title>{escape(title)}</title><style>{_KIT}</style></head>"
+        f'<body><div class="app"><header class="top">{top}</header>{main}</div>'
         f"<script>{_SCRIPT}</script></body></html>\n",
         headers=_NO_FRAMING,
     )
 
 
-def _alert(title: str, text: str) -> str:
-    return f'<div class="alert danger">{_icon("alert")}<div><b>{title}</b><p>{text}</p></div></div>'
+_BACK = '<a class="back" href="/">← Your questions</a>'
 
 
 def _same_origin(request: Request) -> bool:
@@ -358,46 +615,58 @@ class Ui:
     # The home page and asking
 
     async def home(self, request: Request) -> Response:
-        return self._home()
+        again = self.submissions.get(request.query_params.get("again", ""))
+        return self._home(question=again.question if again is not None else "")
 
-    def _home(self, error: str = "", question: str = "") -> HTMLResponse:
+    def _home(self, error: bool = False, question: str = "") -> HTMLResponse:
+        alert = (
+            '<p class="alert" role="alert">Write a question, then press Ask.</p>' if error else ""
+        )
+        focus = " autofocus" if question else ""
         form = (
-            '<form class="hd-card" method="post" action="/runs">'
             '<h1><label for="question">Ask about US flights</label></h1>'
-            f"{error}"
-            '<textarea class="field" id="question" name="question" required '
-            'placeholder="What share of flights arrived on time last summer?">'
+            f'{alert}<form class="ask{" err" if error else ""}" method="post" action="/runs">'
+            f'<textarea id="question" name="question" rows="2" placeholder="{_PLACEHOLDER}"{focus}>'
             f"{escape(question)}</textarea>"
-            '<div class="ask-row"><button class="btn pri" type="submit">Ask</button></div></form>'
+            f'<div class="askrow"><span class="scope">{COVERAGE}</span>'
+            '<button type="submit" class="go">Ask</button></div></form>'
         )
         submissions = self.submissions.newest_first()
         if not submissions:
-            listing = '<p class="muted">No questions yet.</p>'
+            examples = "".join(
+                f'<button type="button" data-fill="{escape(example)}">{escape(example)}</button>'
+                for example in _EXAMPLES
+            )
+            listing = f'<h2>Try one of these</h2><div class="ex">{examples}</div>'
         else:
             by_run = self._lines_by_run()
-            waiting = {question.run_id for question in self.gate.questions.waiting()}
-            statuses = [
-                (s, run_status(s, by_run.get(s.run_id, []), s.run_id in waiting))
-                for s in submissions
-            ]
-            rows = "".join(
-                "<tr>"
-                f'<td><a class="cl" href="/runs/{escape(s.run_id)}">{escape(s.question)}</a></td>'
-                f"<td>{agent_name(s.agent)}</td>"
-                f'<td data-row="{escape(s.run_id)}" data-status="{status.key}">'
-                f"{status.badge()}</td>"
-                f"<td>{_time(s.submitted_at, day=True)}</td>"
-                "</tr>"
-                for s, status in statuses
+            asked = {s.run_id: s for s in submissions}
+            waiting = [q for q in self.gate.questions.waiting() if q.run_id in asked]
+            waiting_runs = {q.run_id for q in waiting}
+            cards = "".join(
+                f'<div class="waitcard" data-card="{escape(q.run_id)}"><div>'
+                f"<b>{escape(agent_name(asked[q.run_id].agent))} is waiting for your reply</b>"
+                f'<br>{escape(asked[q.run_id].question)}</div><a href="/runs/{escape(q.run_id)}">'
+                "Reply</a></div>"
+                for q in {q.run_id: q for q in waiting}.values()
             )
+            rows = []
+            for s in submissions:
+                status = run_status(s, by_run.get(s.run_id, []), s.run_id in waiting_runs)
+                new = ' class="new"' if status.key == "waiting" else ""
+                rows.append(
+                    f'<a href="/runs/{escape(s.run_id)}"{new} data-run="{escape(s.run_id)}" '
+                    f'data-status="{status.key}"><span class="q">{escape(s.question)}</span>'
+                    f'<span class="when">{time_html(s.submitted_at, "day")}</span>'
+                    f"{status.html()}</a>"
+                )
             listing = (
-                '<div class="tbox"><table class="tbl runs"><colgroup><col>'
-                '<col style="width:80px"><col style="width:140px"><col style="width:130px">'
-                "</colgroup><thead><tr><th>Question</th><th>Agent</th><th>Status</th>"
-                f"<th>Asked</th></tr></thead><tbody>{rows}</tbody></table></div>"
+                f'<div id="waiting">{cards}</div><h2>Your questions</h2>'
+                f'<div class="list">{"".join(rows)}</div>'
             )
-        body = f'{form}<h2 class="sect-t">Your questions</h2>{listing}'
-        return _page("Questions", body)
+        top = '<a class="brand" href="/">answer-lineage</a>'
+        main = f'<main class="home"><div>{form}{listing}</div></main>'
+        return _page("Ask about US flights", top, main)
 
     async def submit(self, request: Request) -> Response:
         if not _same_origin(request):
@@ -406,8 +675,7 @@ class Ui:
         question = form.get("question")
         question = question.strip() if isinstance(question, str) else ""
         if not question:
-            error = _alert("Write a question, then press Ask.", "Nothing was sent.")
-            page = self._home(error)
+            page = self._home(error=True)
             page.status_code = 400
             return page
         submission = self.submissions.submit(question)
@@ -415,104 +683,79 @@ class Ui:
 
     # A run
 
+    def _run(self, submission: Submission) -> _Run:
+        lines = self.gate.run_lines(submission.run_id)
+        asked = next(
+            (q for q in self.gate.questions.waiting() if q.run_id == submission.run_id), None
+        )
+        return _Run(
+            submission,
+            lines,
+            asked,
+            run_status(submission, lines, asked is not None),
+            agent_name(submission.agent),
+        )
+
     async def run_page(self, request: Request) -> Response:
         submission = self.submissions.get(request.path_params["run_id"])
         if submission is None:
-            body = _alert("No question was asked here with that run.", "")
-            page = _page("Not found", f'{body}<p><a href="/">All questions</a></p>', "Not found")
+            main = (
+                '<main class="nf"><div><b>No question at this link.</b>'
+                '<a class="btn" href="/">All questions</a></div></main>'
+            )
+            page = _page("Not found", _BACK, main)
             page.status_code = 404
             return page
-        run_id = submission.run_id
-        lines = self.gate.run_lines(run_id)
-        asked = [q for q in self.gate.questions.waiting() if q.run_id == run_id]
-        status = run_status(submission, lines, bool(asked))
-        agent = agent_name(submission.agent)
-        views = f"/runs/{escape(run_id)}/views"
-        ended_on_answer = status.key in ("answered", "declined")
-        if ended_on_answer:
-            # The asker view below opens with the question, the run and the agent.
-            parts = [
-                '<section class="hd-card"><div class="title"><div class="meta">'
-                f"{status.badge()}</div>"
-                f'<div class="acts"><a class="btn" href="{views}/reviewer" '
-                'target="_blank" rel="noopener">Reviewer view</a></div></div></section>'
-            ]
-        else:
-            named = f"<span>{agent}</span>" if agent else ""
-            parts = [
-                '<section class="hd-card"><div class="title"><div>'
-                f"<h1>{escape(submission.question)}</h1></div></div>"
-                f'<div class="meta">{status.badge()}{named}'
-                f'<span class="mono">{escape(run_id)}</span></div></section>'
-            ]
-        if status.key == "waiting":
-            reply = f"/api/runs/{escape(run_id)}/questions/{escape(asked[0].id)}"
-            parts.append(self._ask_card(reply, agent, asked[0].question, asked[0].options))
-        if status.key == "failed":
-            parts.append(
-                _alert(
-                    f"The run failed: {escape(status.reason or '')}.",
-                    'Ask it again from <a href="/">the questions page</a>.',
-                )
-            )
-        steps = trail_html(lines, status, submission.agent)
-        trail = f'<ol class="steps trail" id="trail">{steps}</ol>'
-        if ended_on_answer:
-            parts.append(
-                f'<iframe class="answer-frame" src="{views}/asker" '
-                'sandbox="allow-same-origin" title="The answer"></iframe>'
-                f'<details class="tech"><summary>{_icon("chev")}What the agent did · '
-                f"{len(lines)} steps</summary>{trail}</details>"
-            )
-        else:
-            parts.append(f'<h2 class="sect-t">What the agent did</h2>{trail}')
-        body = (
-            f'<div class="col" data-run="{escape(run_id)}" data-status="{status.key}" '
-            f'data-waiting="{escape(asked[0].id) if asked else ""}">{"".join(parts)}</div>'
+        run = self._run(submission)
+        glossary = self.gate.glossary
+        question = escape(submission.question)
+        top = (
+            f'{_BACK}<span class="ttl">{question}</span>{run.status.html()}'
+            '<button type="button" class="dbtn" data-toggle aria-expanded="false" '
+            'aria-controls="panel">Details</button>'
         )
-        return _page(submission.question, body, submission.question)
-
-    def _ask_card(self, reply: str, agent: str, question: str, options: Sequence[str]) -> str:
-        """The agent's waiting question, with its options and a box for words; `reply` is the
-        route its reply goes to, already escaped."""
-        buttons = "".join(
-            f'<button class="btn" type="button" data-option="{number}">{escape(option)}</button>'
-            for number, option in enumerate(options, start=1)
+        main = (
+            f'<main class="main" data-run="{escape(submission.run_id)}" '
+            f'data-status="{run.status.key}" '
+            f'data-waiting="{escape(run.asked.id) if run.asked else ""}" '
+            f'data-lines="{len(run.lines)}" data-since="{escape(submission.submitted_at)}">'
+            f'<div class="conv"><div class="thread"><div id="thread">{_thread(run, glossary)}'
+            f'</div></div><div class="composer">{_composer(run)}</div></div>'
+            f'<div class="scrim" data-close></div>{_panel(run, glossary)}</main>'
         )
-        return (
-            f'<section class="hd-card" data-reply="{reply}" data-agent="{escape(agent)}">'
-            f'<span class="sect-t">{agent} asks you</span>'
-            f'<p class="rq">{escape(question)}</p><div class="opts">{buttons}</div>'
-            '<form class="reply"><label class="input"><input name="words" required '
-            'placeholder="Or answer in your own words" aria-label="Your own words"></label>'
-            '<button class="btn pri" type="submit">Send</button></form>'
-            f'<div class="alert danger" hidden>{_icon("alert")}<div><b>The reply was not sent.</b>'
-            "<p></p></div></div></section>"
+        shown = (
+            f"{run.agent} asks you" if run.status.key == "waiting" else STATUS_WORDS[run.status.key]
         )
+        return _page(f"{shown} · {submission.question}", top, main)
 
     async def view(self, request: Request) -> Response:
         run_id = request.path_params["run_id"]
         if self.submissions.get(run_id) is None:
             return PlainTextResponse("no question was asked here with that run", status_code=404)
-        return self.asker.view_page(run_id, request.path_params["view"])
+        response = self.asker.view_page(run_id, request.path_params["view"], asked_here=True)
+        response.headers.update(_NO_FRAMING)
+        return response
 
     async def run_state(self, request: Request) -> Response:
+        """Where a run stands. With `?lines=n` and a run that has other than n receipt lines, also
+        the thread and the steps, as the question page shows them."""
         submission = self.submissions.get(request.path_params["run_id"])
         if submission is None:
             return JSONResponse({"error": "no question was asked with that run"}, status_code=404)
-        lines = self.gate.run_lines(submission.run_id)
-        asked = [q for q in self.gate.questions.waiting() if q.run_id == submission.run_id]
-        status = run_status(submission, lines, bool(asked))
-        return JSONResponse(
-            {
-                "status": status.key,
-                "badge": status.badge(),
-                "reason": status.reason,
-                "agent": agent_name(submission.agent) or None,
-                "waiting": asked[0].id if asked else None,
-                "trail": trail_html(lines, status, submission.agent),
-            }
-        )
+        run = self._run(submission)
+        state: dict[str, Any] = {
+            "status": run.status.key,
+            "label": STATUS_WORDS[run.status.key],
+            "reason": run.status.reason,
+            "agent": run.agent or None,
+            "waiting": run.asked.id if run.asked else None,
+            "lines": len(run.lines),
+        }
+        known = request.query_params.get("lines")
+        if known is not None and known != str(len(run.lines)):
+            state["thread"] = _thread(run, self.gate.glossary)
+            state["steps"] = _steps(run, self.gate.glossary)
+        return JSONResponse(state)
 
     async def reply(self, request: Request) -> Response:
         """A reply to the agent's waiting question, as `POST /questions/{id}` takes it, for a

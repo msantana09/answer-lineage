@@ -15,7 +15,7 @@ text (its verdict, its wording) is not checked.
 """
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
@@ -111,18 +111,31 @@ class WrittenNumber:
 def written_numbers(text: str) -> list[WrittenNumber]:
     """The numbers a text writes, in order, years and calendar dates left out."""
     found = []
-    for match in _NUMBER.finditer(_DATES.sub(" ", text)):
+    for match in _number_matches(_DATES.sub(" ", text)):
         number = _decimal(match["number"])
         percent = match["percent"] is not None
         scale = match["scale"]
-        if _is_year(match["number"]) and not percent and scale is None:
-            continue
         shown = _shown_places(match["number"])
         if scale is not None:
             places = _SCALES[scale.lower()]
             number, shown = number.scaleb(places), shown - places
         found.append(WrittenNumber(match[0].strip(), number, shown, percent))
     return found
+
+
+def number_spans(text: str) -> list[tuple[int, int]]:
+    """Where in `text` each number `written_numbers` finds is written, as (start, end) offsets in
+    the same order. Dates are blanked to the same length, so the offsets are the text's own."""
+    blanked = _DATES.sub(lambda date: " " * len(date[0]), text)
+    return [match.span() for match in _number_matches(blanked)]
+
+
+def _number_matches(text: str) -> Iterator[re.Match[str]]:
+    """The number matches in a text whose dates are blanked, years left out."""
+    for match in _NUMBER.finditer(text):
+        if _is_year(match["number"]) and match["percent"] is None and match["scale"] is None:
+            continue
+        yield match
 
 
 def _numbers_in_row(row: Mapping[str, Any]) -> list[Decimal]:
