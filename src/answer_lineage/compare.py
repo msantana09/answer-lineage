@@ -6,9 +6,13 @@ Each assumption gets one tag:
 - `certified`: it is the certified measure's stored calculation, term for term.
 - `you said`: the agent cites the asker's reply for the columns it rests on, and every value it
   compares with (a date, a number, a code) is found in that reply; a strict bound counts as the
-  last value it lets in, so `FlightDate < '2026-09-01'` is August 31. A date condition the agent
-  cites no reply for is the asker's too when the question they asked names every value it lets
-  in: its year, its month as a word, its quarter in quarter wording, its day beside its month,
+  last value it lets in, so `FlightDate < '2026-09-01'` is August 31. A 0/1 column's 0, in an
+  equality ANDed into the condition, is in a reply that leaves the column out by name ("leave
+  cancelled flights out" for `Cancelled = 0`), and its 1 in one that names it and never leaves
+  it out (see `_flag_said`). When several cited replies rest on one condition, each of its terms
+  is confirmed against the reply cited for its columns. A date condition the agent cites no
+  reply for is the asker's too when the question they asked names every value it lets in: its
+  year, its month as a word, its quarter in quarter wording, its day beside its month,
   or the first or last day of a named month, or of a named year when no month is named. Only a
   condition that keeps values in (=, IN, BETWEEN, <, <=, >, >=) is credited so. Other values
   found in the question stay the agent's choice: "at LGA" does not say whether the flights
@@ -21,13 +25,14 @@ written in: an average of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0 END)`,
 0))`, `AVG(CAST(c AS INT))`), or a count of rows meeting a condition over a count of rows
 (`SUM(CASE ...) / COUNT(*)`, `COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1 END) /
 COUNT(*)`), each possibly scaled by a number, cast or rounded. A 0/1 column (one a certified
-calculation compares with 0 or 1) stands for its own indicator, so `AVG(ArrDel15)` and
-`SUM(ArrDel15) / COUNT(*)` count `ArrDel15 = 1`; a count of a column counts the rows where it is
-not null. A filter the rate reads that a measure's top counts narrows the rows on top and
-underneath alike, so `SUM(ArrDel15) / COUNT(*) ... WHERE Cancelled = 0 AND Diverted = 0` is read
-as the late share below, and the filter is compared as part of the rate. A rate written twice in
-one select, the same terms on top and underneath, is read once. Each rate's condition counted is
-compared with its measure's certified top, term by term; what the rate is taken over (the filters
+calculation compares with 0 or 1) stands for its own indicator, so `SUM(ArrDel15) / COUNT(*)`
+counts `ArrDel15 = 1` over every row; `AVG(ArrDel15)` counts it over the rows where ArrDel15 is
+not null, as a count of a column counts the rows where it is not null. A filter the rate reads
+that a measure's top counts narrows the rows on top and underneath alike, so
+`SUM(ArrDel15) / COUNT(*) ... WHERE Cancelled = 0 AND Diverted = 0` is read as the late share
+below, and the filter is compared as part of the rate. A rate written twice in one select, the
+same terms on top and underneath, is read once. Each rate's condition counted is compared with
+its measure's certified top, term by term; what the rate is taken over (the filters
 of its select and of the subqueries and CTEs that select reads, and a counted denominator) with
 the certified bottom. A difference is flagged, except one the asker's reply backs, which the
 receipt marks as following the asker. A query that names a measure but holds no rate code can
@@ -164,10 +169,6 @@ def compare(
         for m in glossary.measures
         for name in (m.calculation.period, *m.calculation.period_parts)
     }
-    reader = _Reader(replies, citations, question, date_columns)
-    flags: list[str] = []
-    assumptions: list[Assumption] = []
-
     flag_columns = {
         column
         for m in glossary.measures
@@ -175,6 +176,23 @@ def compare(
         if side is not None
         for column in _flag_columns(_terms(exp.condition(side, dialect=DIALECT)))
     }
+    flag_words = {
+        column: tuple(
+            sorted(
+                {column}
+                | {
+                    term.name.lower()
+                    for term in glossary.terms
+                    if any(_bare(c).lower() == column for c in term.columns)
+                }
+            )
+        )
+        for column in flag_columns
+    }
+    reader = _Reader(replies, citations, question, date_columns, flag_words)
+    flags: list[str] = []
+    assumptions: list[Assumption] = []
+
     rates = _find_rates(tree, flag_columns)
     picks = _picked(rates, named, glossary.measures)
     measures: list[Measure] = []
@@ -353,8 +371,12 @@ def _unwrap(expression: exp.Expr) -> exp.Expr:
 
 def _rate(expression: exp.Expr, flags: set[str]) -> tuple[exp.Expr, exp.Expr | None] | None:
     if isinstance(expression, exp.Avg):
-        top = _indicator(_unwrap(expression.this), flags)
-        return None if top is None else (top, None)
+        inner = _unwrap(expression.this)
+        top = _indicator(inner, flags)
+        if top is None:
+            return None
+        # AVG of a column leaves out the rows where it is null; of a CASE, it leaves none out.
+        return top, (_not_null(inner) if isinstance(inner, exp.Column) else None)
     if isinstance(expression, exp.Div):
         top = _counted(_unwrap(expression.left), flags)
         if top is None:
@@ -396,8 +418,12 @@ def _counted(expression: exp.Expr, flags: set[str]) -> exp.Expr | None:
             if inner.args.get("default") is None:
                 return inner.args["ifs"][0].this
         if isinstance(inner, exp.Column):
-            return exp.Not(this=exp.Is(this=inner.copy(), expression=exp.Null()))
+            return _not_null(inner)
     return None
+
+
+def _not_null(column: exp.Column) -> exp.Expr:
+    return exp.Not(this=exp.Is(this=column.copy(), expression=exp.Null()))
 
 
 def _counts_every_row(expression: exp.Expr) -> bool:
@@ -688,32 +714,52 @@ class _Reader:
         citations: Iterable[Citation],
         question: str,
         date_columns: set[str],
+        flag_words: Mapping[str, tuple[str, ...]],
     ) -> None:
         self.replies = replies
         self.citations = list(citations)
         self.question = question
         self.date_columns = date_columns
+        self.flag_words = flag_words
+        """The words a reply names each 0/1 column by: its name and its glossary terms'."""
         self.used: set[int] = set()
 
     def assumption(self, part: Part, expression: exp.Expr) -> Assumption:
+        """Tag a condition. When more than one citation rests on its columns, each of its ANDed
+        terms is confirmed against the replies cited for that term's columns, or the first
+        citation's when none is."""
         columns = _columns(expression)
         sql = _text(expression)
-        for index, citation in enumerate(self.citations):
-            cited = {_bare(column).lower() for column in citation.columns}
-            if not cited & {column.lower() for column in columns}:
-                continue
-            self.used.add(index)
-            reply = self.replies.get(citation.question_id)
-            if reply is not None and _confirmed(expression, reply):
+        cited = [
+            (index, citation)
+            for index, citation in enumerate(self.citations)
+            if _cited(citation) & {column.lower() for column in columns}
+        ]
+        if cited:
+            self.used.update(index for index, _ in cited)
+            first = cited[0][1]
+            failed = None
+            for term in _terms(expression) if len(cited) > 1 else [expression]:
+                term_columns = {column.lower() for column in _columns(term)}
+                covering = [c for _, c in cited if _cited(c) & term_columns] or [first]
+                if not any(
+                    (reply := self.replies.get(c.question_id)) is not None
+                    and _confirmed(term, reply, self.flag_words)
+                    for c in covering
+                ):
+                    failed = covering[0]
+                    break
+            if failed is None:
                 return Assumption(
                     part=part,
                     sql=sql,
                     columns=columns,
                     tag="you said",
-                    question_id=citation.question_id,
+                    question_id=first.question_id,
                 )
+            reply = self.replies.get(failed.question_id)
             reason = (
-                f"no answered question {citation.question_id} in this run"
+                f"no answered question {failed.question_id} in this run"
                 if reply is None
                 else f"not every value it compares with is in the reply {reply!r}"
             )
@@ -722,7 +768,7 @@ class _Reader:
                 sql=sql,
                 columns=columns,
                 tag="you said, not confirmed",
-                question_id=citation.question_id,
+                question_id=failed.question_id,
                 flags=(f"The agent cites the asker for this, but {reason}.",),
             )
         dated = bool(columns) and {_bare(c).lower() for c in columns} <= self.date_columns
@@ -731,6 +777,7 @@ class _Reader:
         return Assumption(part=part, sql=sql, columns=columns, tag="agent's choice")
 
     def unused_citations(self) -> list[str]:
+        """A flag for each citation no condition's columns rest on."""
         return [
             f"The agent cites question {citation.question_id} for "
             f"{', '.join(citation.columns)}, but no condition of the query rests on them."
@@ -739,8 +786,14 @@ class _Reader:
         ]
 
 
-def _confirmed(expression: exp.Expr, reply: str) -> bool:
-    """Whether every value the condition compares with is found in the reply."""
+def _cited(citation: Citation) -> set[str]:
+    """The bare, lowercased columns a citation names."""
+    return {_bare(column).lower() for column in citation.columns}
+
+
+def _confirmed(expression: exp.Expr, reply: str, flag_words: Mapping[str, tuple[str, ...]]) -> bool:
+    """Whether every value the condition compares with is found in the reply. A 0/1 column's 0 or
+    1 is found in words (see `_flag_said`)."""
     words = reply.lower()
     years = set(_YEARS.findall(reply))
     months = [
@@ -756,7 +809,11 @@ def _confirmed(expression: exp.Expr, reply: str) -> bool:
         return False
     for literal in literals:
         value, step = literal.this, _strict_step(literal)
-        if id(literal) in month_values and value.isdigit() and 1 <= int(value) <= 12:
+        flag = _flag_compared(literal, expression, flag_words)
+        if flag is not None:
+            if not _flag_said(flag, flag_words, value == "1", words):
+                return False
+        elif id(literal) in month_values and value.isdigit() and 1 <= int(value) <= 12:
             if int(value) + step not in _months_named(words):
                 return False
         elif literal.is_string and (date := _iso_date(value)) is not None:
@@ -771,6 +828,65 @@ def _confirmed(expression: exp.Expr, reply: str) -> bool:
             if not _number_in(value, words):
                 return False
     return True
+
+
+def _flag_compared(
+    literal: exp.Literal, condition: exp.Expr, flag_words: Mapping[str, tuple[str, ...]]
+) -> str | None:
+    """The 0/1 column a 0 or 1 is compared with for equality, lowercased, when that equality is
+    one of the condition's ANDed terms (no NOT or OR above it); None otherwise."""
+    parent = literal.parent
+    if literal.is_string or literal.this not in ("0", "1") or not isinstance(parent, exp.EQ):
+        return None
+    node: exp.Expr | None = parent
+    while node is not condition:
+        node = node.parent if node is not None else None
+        if not isinstance(node, exp.And | exp.Paren):
+            return None
+    other = parent.expression if parent.this is literal else parent.this
+    if isinstance(other, exp.Column) and other.name.lower() in flag_words:
+        return other.name.lower()
+    return None
+
+
+_LEAVE = r"(?:leave|leaving|keep|keeping|take|taking)"
+_EXCLUDE = (
+    r"(?:exclude|excluding|drop|dropping|omit|omitting|remove|removing|skip|skipping|without|no)"
+)
+_LEFT_OUT = r"(?:excluded|dropped|removed|omitted|left\s+out)"
+_NEGATED = re.compile(r"(?:\bdon't|\bdo\s+not|\bnever|\bnot)\s+$")
+
+
+def _flag_said(
+    column: str, flag_words: Mapping[str, tuple[str, ...]], is_one: bool, words: str
+) -> bool:
+    """Whether a reply says what a 0/1 column's 0 or 1 says. The reply names a column by its name
+    or a glossary term's. It leaves a list of named columns out in "leave X out", "leave out X",
+    "exclude X" (or drop, omit, remove, skip, without, no) and "X excluded" (or dropped, removed,
+    omitted, left out), unless "don't", "do not", "never" or "not" comes just before. A 0 is said
+    when the reply leaves the column out; a 1 when it names the column and never leaves it out."""
+    names = flag_words[column]
+    if not any(re.search(rf"\b{re.escape(name)}\b", words) for name in names):
+        return False
+    every = sorted({name for named in flag_words.values() for name in named}, key=len, reverse=True)
+    item = "|".join(re.escape(name) for name in every)
+    listed = (
+        rf"(?:(?:the|any|all)\s+)?(?:{item})(?:\s*(?:/|,|&|\band\b|\bor\b)\s*(?:{item}))*"
+        r"(?:\s+flights?)?"
+    )
+    patterns = (
+        rf"\b{_LEAVE}\s+{listed}\s+out\b",
+        rf"\b{_LEAVE}\s+out\s+{listed}",
+        rf"\b{_EXCLUDE}\s+{listed}",
+        rf"\b{listed}\s+(?:(?:are|is)\s+)?{_LEFT_OUT}\b",
+    )
+    left_out = any(
+        any(re.search(rf"\b{re.escape(name)}\b", match[0]) for name in names)
+        and not _NEGATED.search(words[: match.start()])
+        for pattern in patterns
+        for match in re.finditer(pattern, words)
+    )
+    return not left_out if is_one else left_out
 
 
 def _number_in(value: str, words: str) -> bool:

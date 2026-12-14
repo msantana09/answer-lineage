@@ -227,6 +227,46 @@ def test_a_clock_time_in_the_reply_confirms_the_time_the_query_compares_with(
     assert all(tag == "you said" for tag in times) is confirmed
 
 
+@pytest.mark.parametrize(
+    ("reply", "condition", "confirmed"),
+    [
+        # Run 20261214T184240Z-ui.458abbfaeab2: the reply said to leave them out, in words.
+        (
+            "Arrived 15+ min late at its destination; leave cancelled/diverted flights out",
+            "Cancelled = 0 AND Diverted = 0",
+            True,
+        ),
+        ("Exclude cancelled flights", "Cancelled = 0", True),
+        ("Only the cancelled flights", "Cancelled = 1", True),
+        ("Count cancelled flights too", "Cancelled = 0", False),
+        ("Leave cancelled flights out", "Cancelled = 1", False),
+        ("Leave diverted flights out", "Cancelled = 0", False),
+        # An excluding word that excludes something else, or is itself negated.
+        ("Count cancelled and diverted flights as not on time", "Cancelled = 0", False),
+        ("Include cancelled flights out of Denver", "Cancelled = 0", False),
+        ("Don't leave out cancelled flights", "Cancelled = 0", False),
+        ("Leave out diverted flights and keep cancelled flights", "Cancelled = 0", False),
+        ("Leave out diverted flights and keep cancelled flights", "Diverted = 0", True),
+        # "Late" alone does not name arrival delay.
+        ("Departed 15+ minutes late", "ArrDel15 = 1", False),
+        # Under a NOT, a 1 keeps nothing the words can confirm.
+        ("Leave cancelled/diverted flights out", "NOT (Cancelled = 1 OR Diverted = 1)", False),
+        ("Count cancelled and diverted flights", "NOT (Cancelled = 1 OR Diverted = 1)", False),
+    ],
+)
+def test_a_reply_in_words_confirms_a_yes_no_column_compared_with_0_or_1(
+    reply: str, condition: str, confirmed: bool
+) -> None:
+    sql = f"SELECT COUNT(*) AS n FROM flights WHERE {condition}"
+    late = Answered(question_id="q2", question="Which flights count?", reply=reply)
+    citations = (Citation(question_id="q2", columns=("Cancelled", "Diverted", "ArrDel15")),)
+
+    filters = compared(sql, measure=None, citations=citations, answered=(late,)).assumptions
+
+    assert filters
+    assert all(f.tag == "you said" for f in filters) is confirmed
+
+
 COMPLETED = "Cancelled = 0 AND Diverted = 0"
 LATE_SHARE = (
     f"ROUND(100.0 * SUM(CASE WHEN {COMPLETED} AND ArrDel15 = 1 THEN 1 ELSE 0 END) "
@@ -302,25 +342,30 @@ def test_every_rate_in_the_select_list_is_compared_with_the_named_measure() -> N
     )
 
 
-@pytest.mark.parametrize(
-    "late",
-    ["ROUND(100.0 * SUM(ArrDel15) / COUNT(*), 1)", "AVG(ArrDel15)"],
-)
-def test_a_late_share_counting_the_flag_over_the_completed_flights_is_the_reversed_measure(
-    late: str,
-) -> None:
+def test_a_late_share_counting_the_flag_over_the_completed_flights_is_the_reversed_measure() -> (
+    None
+):
     # Run 20261214T184240Z-ui.458abbfaeab2: the late share written as a sum of the 0/1 column,
     # with cancelled and diverted flights left out in WHERE, was not read as a rate at all.
     sql = (
         "SELECT MIN(FlightDate) AS first_date, MAX(FlightDate) AS last_date,"
         " COUNT(*) AS flights_flown, SUM(ArrDel15) AS late_flights,"
-        f" {late} AS pct_late"
+        " ROUND(100.0 * SUM(ArrDel15) / COUNT(*), 1) AS pct_late"
         " FROM flights"
         " WHERE Origin = 'DEN' AND CRSDepTime >= 1700 AND CRSDepTime <= 2359"
         " AND Cancelled = 0 AND Diverted = 0"
     )
+    # Each left-out kind of flight cited to its own reply.
+    answered = (
+        Answered(question_id="q1", question="Cancelled?", reply="Exclude cancelled flights"),
+        Answered(question_id="q2", question="Diverted?", reply="Leave diverted flights out"),
+    )
+    citations = (
+        Citation(question_id="q1", columns=("Cancelled",)),
+        Citation(question_id="q2", columns=("Diverted",)),
+    )
 
-    comparison = compared(sql, measure=None, citations=(), answered=())
+    comparison = compared(sql, measure=None, citations=citations, answered=answered)
 
     assert [(r.column, r.measure, r.reversed) for r in comparison.rates] == [
         ("pct_late", "On-time rate", True)
@@ -330,13 +375,15 @@ def test_a_late_share_counting_the_flag_over_the_completed_flights_is_the_revers
         "ArrDel15 = 1 AND Cancelled = 0 AND Diverted = 0",
         "certified",
     )
-    assert parts["rate: underneath"].sql == "Cancelled = 0 AND Diverted = 0"
-    assert parts["rate: underneath"].flags == (
+    underneath = parts["rate: underneath"]
+    assert (underneath.sql, underneath.tag) == ("Cancelled = 0 AND Diverted = 0", "you said")
+    assert underneath.notes == (
         "Adds Cancelled = 0, which On-time rate does not count underneath.",
         "Adds Diverted = 0, which On-time rate does not count underneath.",
     )
     filters = [a.sql for a in comparison.assumptions if a.part == "filter"]
     assert filters == ["Origin = 'DEN'", "CRSDepTime >= 1700", "CRSDepTime <= 2359"]
+    assert comparison.flags == ()
 
 
 @pytest.mark.parametrize(
@@ -347,6 +394,13 @@ def test_a_late_share_counting_the_flag_over_the_completed_flights_is_the_revers
         ("SELECT SUM(ArrDel15) / COUNT(*) AS late FROM flights WHERE Origin = 'DEN'", None),
         (
             "SELECT SUM(ArrDel15) / COUNT(ArrDel15) AS late FROM flights WHERE Origin = 'DEN'",
+            "NOT ArrDel15 IS NULL",
+        ),
+        # AVG leaves out the rows where the column is null, here even with cancelled and
+        # diverted flights left out too: code does not know those are the same rows.
+        (
+            "SELECT AVG(ArrDel15) AS late FROM flights"
+            " WHERE Origin = 'DEN' AND Cancelled = 0 AND Diverted = 0",
             "NOT ArrDel15 IS NULL",
         ),
     ],
