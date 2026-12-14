@@ -12,7 +12,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from html import escape
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from answer_lineage.glossary import Glossary
 from answer_lineage.prose import number_spans
@@ -270,18 +270,80 @@ def check_line(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
     return f'<p class="note">{text}</p>'
 
 
-def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
-    """The tags under an answer, from its comparison: the certified measure, each reply its
-    final query rests on, the asker's question when it does, and the count of the agent's own
-    choices. Each opens the details panel at "What this answer rests on" (`data-go="rests"`)."""
+class MeasureCheck(NamedTuple):
+    """A certified measure a rate of the final query is compared with."""
+
+    measure: str
+    reversed: bool
+    """Whether the rate counts the rows the measure leaves out."""
+    certified: bool
+    """Whether the rate's top is tagged certified."""
+
+
+def rates_of(comparison: Mapping[str, Any]) -> list[Line]:
+    """The rates of an answer line's comparison, each with its `column`, `sql`, `measure` and
+    `reversed`. A line written before rates were read one by one holds one `measure` (and maybe
+    `reversed`), read as its one rate."""
+    if "rates" in comparison:
+        return comparison["rates"]
+    return [
+        {
+            "column": None,
+            "sql": "",
+            "measure": comparison["measure"],
+            "reversed": comparison.get("reversed", False),
+        }
+    ]
+
+
+def rate_of(assumption: Mapping[str, Any]) -> int | None:
+    """The index in `rates_of` of the rate an assumption is a part of; None for a part that is
+    not a rate's. A rate part of a line written before rates were read one by one is the one
+    rate's."""
+    if "rate" in assumption:
+        return assumption["rate"]
+    return 0 if assumption["part"] in ("rate: on top", "rate: underneath") else None
+
+
+def measure_checks(answer: Mapping[str, Any]) -> list[MeasureCheck]:
+    """Each certified measure an answer line's final query's rates are compared with, once per
+    measure and direction, in the order of the rates; then the measure the agent names when no
+    rate is compared with it (code read no rate), not confirmed. A line written before rates were
+    read one by one holds its named measure in its one rate."""
     comparison = answer["comparison"]
-    measure = comparison["measure"]
-    if measure is None:
-        tags = ["No certified measure"]
-    elif _certified(comparison):
-        tags = [f"Certified: {_measure_label(comparison)}"]
-    else:
-        tags = [f"{measure}, not confirmed as certified"]
+    checks: dict[tuple[str, bool], MeasureCheck] = {}
+    for index, rate in enumerate(rates_of(comparison)):
+        measure, turned = rate["measure"], bool(rate.get("reversed"))
+        if measure is None or (measure, turned) in checks:
+            continue
+        certified = any(
+            a["part"] == "rate: on top" and a["tag"] == "certified" and rate_of(a) == index
+            for a in comparison["assumptions"]
+        )
+        checks[measure, turned] = MeasureCheck(measure, turned, certified)
+    named = answer["measure"]
+    if "rates" in comparison and named is not None and all(m != named for m, _ in checks):
+        checks[named, False] = MeasureCheck(named, False, False)
+    return list(checks.values())
+
+
+def measure_label(measure: str, turned: bool) -> str:
+    """A measure's name, with ", reversed" when the answer counts what it leaves out."""
+    return f"{measure}, reversed" if turned else measure
+
+
+def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
+    """The tags under an answer, from its comparison: each certified measure its rates are
+    compared with, each reply its final query rests on, the asker's question when it does, and
+    the count of the agent's own choices. Each opens the details panel at "What this answer
+    rests on" (`data-go="rests"`)."""
+    comparison = answer["comparison"]
+    tags = [
+        f"Certified: {measure_label(check.measure, check.reversed)}"
+        if check.certified
+        else f"{measure_label(check.measure, check.reversed)}, not confirmed as certified"
+        for check in measure_checks(answer)
+    ] or ["No certified measure"]
     cited = _cited(comparison)
     for ask in _asks(lines):
         if ask["question_id"] in cited:
@@ -301,30 +363,34 @@ def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
 
 
 def rests_html(answer: Line, lines: Sequence[Line], glossary: Glossary, agent: str) -> str:
-    """The body of "What this answer rests on": the certified measure and its definition, every
-    question the agent asked with the reply (marked when the final query cites it without code
-    confirming it), the asker's question when the final query rests on it, and each of the
-    agent's own choices with the glossary terms for its columns."""
+    """The body of "What this answer rests on": each certified measure the final query's rates
+    are compared with and its definition, every question the agent asked with the reply (marked
+    when the final query cites it without code confirming it), the asker's question when the
+    final query rests on it, and each of the agent's own choices with the glossary terms for its
+    columns."""
     comparison = answer["comparison"]
     name = escape(agent)
-    measure = comparison["measure"]
-    if measure is None:
-        certified = "None used"
-    else:
-        definition = escape(next(m.definition for m in glossary.measures if m.name == measure))
-        if comparison.get("reversed"):
+    blocks = []
+    for check in measure_checks(answer):
+        measure = escape(check.measure)
+        definition = escape(
+            next(m.definition for m in glossary.measures if m.name == check.measure)
+        )
+        if check.reversed:
             certified = (
-                f"<b>{escape(measure)}, reversed:</b> this answer counts the flights it does not. "
+                f"<b>{measure}, reversed:</b> this answer counts the flights it does not. "
                 f"{definition}"
             )
-        elif _certified(comparison):
-            certified = f"<b>{escape(measure)}.</b> {definition}"
+        elif check.certified:
+            certified = f"<b>{measure}.</b> {definition}"
         else:
             certified = (
-                f"<b>{escape(measure)}</b>, named by {name}; not confirmed as the certified "
+                f"<b>{measure}</b>, named by {name}; not confirmed as the certified "
                 f"calculation. Its definition: {definition}"
             )
-    blocks = [_kv("Certified definition", certified)]
+        blocks.append(_kv("Certified definition", certified))
+    if not blocks:
+        blocks.append(_kv("Certified definition", "None used"))
     cited = _cited(comparison)
     asks = _asks(lines)
     for ask in asks:
@@ -555,7 +621,7 @@ def _step(
         if comparison["assumptions"]:
             conditions = "".join(
                 f"<tr><td><code>{escape(a['sql'])}</code></td>"
-                f"<td>{escape(_source(a['tag'], _measure_label(comparison), agent, voice))}</td>"
+                f"<td>{escape(_source(a['tag'], _rate_label(line, a), agent, voice))}</td>"
                 "</tr>"
                 for a in comparison["assumptions"]
             )
@@ -580,21 +646,20 @@ def _source(tag: str, measure: str | None, agent: str, voice: Voice) -> str:
     }[tag]
 
 
-def _measure_label(comparison: Mapping[str, Any]) -> str | None:
-    """The measure's name, with ", reversed" when the answer counts what it leaves out."""
-    measure = comparison["measure"]
-    if measure is None or not comparison.get("reversed"):
-        return measure
-    return f"{measure}, reversed"
+def _rate_label(answer: Mapping[str, Any], assumption: Mapping[str, Any]) -> str | None:
+    """The label of the measure an assumption's rate is compared with; for a part that is not a
+    rate's, the first measure checked. None when there is none."""
+    rates = rates_of(answer["comparison"])
+    index = rate_of(assumption)
+    if index is not None:
+        rate = rates[index]
+        return None if rate["measure"] is None else measure_label(rate["measure"], rate["reversed"])
+    checks = measure_checks(answer)
+    return measure_label(checks[0].measure, checks[0].reversed) if checks else None
 
 
 def _asks(lines: Sequence[Line]) -> list[Line]:
     return [line for line in lines if line["kind"] == "ask"]
-
-
-def _certified(comparison: Mapping[str, Any]) -> bool:
-    """Whether any assumption of the final query is tagged certified."""
-    return any(a["tag"] == "certified" for a in comparison["assumptions"])
 
 
 def _cited(comparison: Mapping[str, Any]) -> dict[str, bool]:

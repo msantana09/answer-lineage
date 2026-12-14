@@ -264,11 +264,101 @@ def test_a_rate_the_agent_names_no_measure_for_is_compared_with_the_one_it_count
 
     comparison = compared(sql, measure=None)
 
-    assert (comparison.measure, comparison.reversed) == (measure, reversed_)
+    assert [(r.measure, r.reversed) for r in comparison.rates] == [(measure, reversed_)]
     parts = {a.part: a for a in comparison.assumptions}
     assert parts["rate: on top"].tag == ("certified" if measure else "agent's choice")
     if underneath is not None:
         assert parts["rate: underneath"].flags == underneath
+
+
+def test_every_rate_in_the_select_list_is_compared_with_the_named_measure() -> None:
+    # Run 20261214T173907Z-ui.82d1014eda12: only the first rate, the late share, was compared,
+    # and the certified on_time_rate after it was never read.
+    sql = (
+        "SELECT COUNT(*) AS scheduled,"
+        " SUM(CASE WHEN Cancelled=1 THEN 1 ELSE 0 END) AS cancelled,"
+        " SUM(CASE WHEN Diverted=1 THEN 1 ELSE 0 END) AS diverted,"
+        " SUM(CASE WHEN Cancelled=0 AND Diverted=0 THEN 1 ELSE 0 END) AS completed,"
+        " SUM(CASE WHEN Cancelled=0 AND Diverted=0 AND ArrDel15=1 THEN 1 ELSE 0 END)"
+        " AS late_arrivals,"
+        " ROUND(100.0*SUM(CASE WHEN Cancelled=0 AND Diverted=0 AND ArrDel15=1 THEN 1 ELSE 0 END)"
+        "/SUM(CASE WHEN Cancelled=0 AND Diverted=0 THEN 1 ELSE 0 END),1) AS pct_late_of_completed,"
+        " ROUND(100.0*SUM(CASE WHEN ArrDel15=0 AND Cancelled=0 AND Diverted=0 THEN 1 ELSE 0 END)"
+        "/COUNT(*),1) AS on_time_rate,"
+        " MIN(FlightDate) AS first_date, MAX(FlightDate) AS last_date"
+        " FROM flights WHERE Origin='DEN' AND CRSDepTime BETWEEN 1700 AND 2359"
+    )
+
+    comparison = compared(sql, citations=(), answered=())
+
+    assert [(r.column, r.measure, r.reversed) for r in comparison.rates] == [
+        ("pct_late_of_completed", "On-time rate", True),
+        ("on_time_rate", "On-time rate", False),
+    ]
+    rate_parts = {(a.rate, a.part): a for a in comparison.assumptions if a.rate is not None}
+    assert rate_parts[(1, "rate: on top")].tag == "certified"
+    assert rate_parts[(0, "rate: underneath")].flags == (
+        "Adds Cancelled = 0, which On-time rate does not count underneath.",
+        "Adds Diverted = 0, which On-time rate does not count underneath.",
+    )
+
+
+def test_a_rate_besides_the_named_measure_that_counts_no_certified_one_is_not_compared() -> None:
+    diverted = "AVG(CASE WHEN Diverted = 1 THEN 1 ELSE 0 END)"
+    sql = f"SELECT {ON_TIME} AS on_time, {diverted} AS diverted FROM flights WHERE {IN_SUMMER}"
+
+    comparison = compared(sql)
+
+    assert [(r.column, r.measure, r.reversed) for r in comparison.rates] == [
+        ("on_time", "On-time rate", False),
+        ("diverted", None, False),
+    ]
+    extra = next(a for a in comparison.assumptions if a.rate == 1)
+    assert (extra.part, extra.tag, extra.flags) == ("rate: on top", "agent's choice", ())
+    assert comparison.flag_count == 0
+
+
+@pytest.mark.parametrize(
+    ("inner", "measure"),
+    [
+        ("AVG(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END)", "Cancellation rate"),
+        (ON_TIME, "On-time rate"),
+    ],
+)
+def test_each_rate_is_taken_over_the_filters_of_its_own_select(inner: str, measure: str) -> None:
+    sql = (
+        f"SELECT {ON_TIME} AS den, (SELECT {inner} FROM flights WHERE Origin = 'ORD') AS ord"
+        " FROM flights WHERE Origin = 'DEN'"
+    )
+
+    comparison = compared(sql, citations=(), answered=())
+
+    assert [r.measure for r in comparison.rates] == ["On-time rate", measure]
+    filters = {a.sql: a.flags for a in comparison.assumptions if a.part == "filter"}
+    assert filters == {
+        f"Origin = '{origin}'": (
+            f"Narrows the flights counted underneath: {narrowed} is certified over every row of "
+            "flights in the period.",
+        )
+        for origin, narrowed in (("DEN", "On-time rate"), ("ORD", measure))
+    }
+
+
+def test_a_named_measure_no_rate_counts_is_compared_with_the_first_rate() -> None:
+    sql = (
+        f"SELECT AVG(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) AS r FROM flights WHERE {IN_SUMMER}"
+    )
+
+    comparison = compared(sql)
+
+    assert [(r.measure, r.reversed) for r in comparison.rates] == [("On-time rate", False)]
+    top = next(a for a in comparison.assumptions if a.part == "rate: on top")
+    assert top.flags == (
+        "Leaves out ArrDel15 = 0, which On-time rate counts on top.",
+        "Leaves out Cancelled = 0, which On-time rate counts on top.",
+        "Leaves out Diverted = 0, which On-time rate counts on top.",
+        "Adds Cancelled = 1, which On-time rate does not count on top.",
+    )
 
 
 def test_a_named_measure_code_cannot_read_is_flagged_for_a_check_by_hand() -> None:

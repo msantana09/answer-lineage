@@ -175,6 +175,57 @@ def test_an_answer_that_reverses_a_certified_measure_says_so() -> None:
     assert "Counted as not meeting the measure" in on_top
 
 
+def test_each_rate_of_the_final_query_shows_the_measure_it_is_compared_with() -> None:
+    late = "Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 1"
+
+    def on_top(rate: int, sql: str) -> dict[str, Any]:
+        return {
+            "part": "rate: on top",
+            "sql": sql,
+            "columns": ["ArrDel15", "Cancelled", "Diverted"],
+            "tag": "certified",
+            "question_id": None,
+            "flags": [],
+            "notes": [],
+            "rate": rate,
+        }
+
+    line = answer(
+        based_on=[],
+        comparison={
+            "rates": [
+                {
+                    "column": "pct_late_of_completed",
+                    "sql": f"SUM(CASE WHEN {late} THEN 1 ELSE 0 END) / COUNT(*)",
+                    "measure": "On-time rate",
+                    "reversed": True,
+                },
+                {
+                    "column": "on_time_rate",
+                    "sql": f"AVG(CASE WHEN {ON_TOP} THEN 1 ELSE 0 END)",
+                    "measure": "On-time rate",
+                    "reversed": False,
+                },
+            ],
+            "assumptions": [on_top(0, late), on_top(1, ON_TOP)],
+            "flags": [],
+        },
+    )
+
+    asker = asker_view([line], GLOSSARY)
+    reviewer = reviewer_view([line], GLOSSARY)
+
+    assert "Certified: On-time rate, reversed</button>" in asker
+    assert "Certified: On-time rate</button>" in asker
+    assert "<b>On-time rate, reversed:</b> this answer counts the flights it does not." in asker
+    assert "Measure: On-time rate, certified, reversed" in reviewer
+    assert "Measure: On-time rate, certified</b>" in reviewer
+    table = reviewer.split('<table class="data">')[1].split("</table>")[0]
+    reversed_row, certified_row = (row for row in table.split("<tr>") if "</td>" in row)
+    assert "Counted as not meeting the measure (pct_late_of_completed)" in reversed_row
+    assert "Counted as meeting the measure (on_time_rate)" in certified_row
+
+
 def test_the_header_counts_flags_and_numbers_not_in_the_result_apart() -> None:
     page = reviewer_view([ask(), answer()], GLOSSARY)
 
@@ -233,8 +284,21 @@ def test_every_value_from_a_person_an_agent_or_the_dataset_is_escaped(
             prose=[],
             answer=envelope([{HOSTILE: HOSTILE}]),
             comparison={
-                "measure": None,
+                "rates": [
+                    {"column": HOSTILE, "sql": HOSTILE, "measure": None, "reversed": False},
+                    {"column": "other", "sql": "", "measure": None, "reversed": False},
+                ],
                 "assumptions": [
+                    {
+                        "part": "rate: on top",
+                        "sql": HOSTILE,
+                        "columns": [],
+                        "tag": "agent's choice",
+                        "question_id": None,
+                        "flags": [],
+                        "notes": [],
+                        "rate": 0,
+                    },
                     {
                         "part": "filter",
                         "sql": HOSTILE,
@@ -243,7 +307,7 @@ def test_every_value_from_a_person_an_agent_or_the_dataset_is_escaped(
                         "question_id": QUESTION_ID,
                         "flags": [HOSTILE],
                         "notes": [HOSTILE],
-                    }
+                    },
                 ],
                 "flags": [HOSTILE, f"The agent cites question {QUESTION_ID} for x."],
             },

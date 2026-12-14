@@ -31,7 +31,10 @@ from answer_lineage.parts import (
     answer_text_html,
     check_line,
     glossary_terms,
+    measure_checks,
     numbers_html,
+    rate_of,
+    rates_of,
     rests_html,
     rows_table,
     sql_html,
@@ -155,7 +158,7 @@ def reviewer_view(lines: Sequence[Line], glossary: Glossary, *, asked_here: bool
     )
     header = _header(answer, agent, declined)
     asked = _asked(asks, agent)
-    table = _asked_defined_executed(answer["comparison"], answer["question"], asks, glossary, agent)
+    table = _asked_defined_executed(answer, answer["question"], asks, glossary, agent)
     text = _answer(answer, agent, declined)
     result = _card("Result", rows_table(answer["answer"]))
     final = _card("Final query", sql_html(answer["sql"]))
@@ -243,28 +246,39 @@ def _asked(asks: Sequence[Line], agent: str) -> str:
 
 
 def _asked_defined_executed(
-    comparison: Mapping[str, Any],
+    answer: Line,
     question: str,
     asks: Sequence[Line],
     glossary: Glossary,
     agent: str,
 ) -> str:
-    """The measure line and the flags about the whole query under it, then one row per assumption:
-    its part, the reply it cites (or the asker's question, when that backs it), the certified
-    fragment for its part, the executed fragment with its glossary terms, flags and notes, and its
-    source."""
-    name = comparison["measure"]
-    measure = None if name is None else next(m for m in glossary.measures if m.name == name)
-    certified = any(a["tag"] == "certified" for a in comparison["assumptions"])
-    turned = bool(comparison.get("reversed"))
-    parts = [_measure_line(measure, certified, turned, agent)]
+    """A measure line per certified measure the rates are compared with or the agent names and
+    the flags about the whole query under them, then one row per assumption: its part (with its
+    rate's column when the query has several rates), the reply it cites (or the asker's question,
+    when that backs it), the certified fragment for its part, the executed fragment with its
+    glossary terms, flags and notes, and its source."""
+    comparison = answer["comparison"]
+    measures = {m.name: m for m in glossary.measures}
+    checks = measure_checks(answer)
+    parts = [
+        _measure_line(measures[check.measure], check.certified, check.reversed, agent)
+        for check in checks
+    ] or [_measure_line(None, False, False, agent)]
     parts += [_flag(flag, asks) for flag in comparison["flags"]]
     if not comparison["assumptions"]:
         parts.append('<p class="empty">No conditions were found in the final query.</p>')
         return _card("Asked, defined, executed", "".join(parts))
     replies = {ask["question_id"]: ask["reply"]["words"] for ask in asks}
+    rates = rates_of(comparison)
+    first = measures[checks[0].measure] if checks else None
     rows = []
     for a in comparison["assumptions"]:
+        index = rate_of(a)
+        rate = None if index is None else rates[index]
+        if rate is None:
+            measure = first
+        else:
+            measure = None if rate["measure"] is None else measures[rate["measure"]]
         question_id = a.get("question_id")
         if question_id is not None:
             reply = replies.get(question_id)
@@ -278,8 +292,10 @@ def _asked_defined_executed(
         executed += "".join(_flag(flag, asks) for flag in a["flags"])
         executed += "".join(f'<p class="note">{escape(note)}</p>' for note in a["notes"])
         part = _PART_WORDS[a["part"]]
-        if turned and a["part"] == "rate: on top":
+        if rate is not None and rate["reversed"] and a["part"] == "rate: on top":
             part = "Counted as not meeting the measure"
+        if rate is not None and rate["column"] is not None and len(rates) > 1:
+            part += f" ({escape(rate['column'])})"
         rows.append(
             f"<tr><td>{part}</td><td>{cited}</td>"
             f"<td>{_defined(a['part'], measure)}</td><td>{executed}</td>"

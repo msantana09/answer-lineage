@@ -499,9 +499,10 @@ class Gate:
 
         `declined` records that the agent says the data cannot answer the question; its query
         then shows what the data does hold. Text holding a `{name}` blank is refused: the gate
-        records the text as written. The written answer's numbers are checked against the result,
-        and the query's assumptions compared with the certified measure it names and the asker's
-        replies it cites. A later answer in the same run replaces this one; both stay in the log.
+        records the text as written, and the measure under the glossary's name for it. The
+        written answer's numbers are checked against the result, and the query's assumptions
+        compared with the certified measures its rates count or name and the asker's replies it
+        cites. A later answer in the same run replaces this one; both stay in the log.
         """
         blank = _BLANK.search(text)
         if blank is not None:
@@ -511,11 +512,13 @@ class Gate:
             )
         if measure is not None:
             names = [m.name for m in self.glossary.measures]
-            if measure.lower() not in {name.lower() for name in names}:
+            named = next((name for name in names if name.lower() == measure.lower()), None)
+            if named is None:
                 raise ToolError(
                     f"refused: no certified measure is named {measure!r}; the certified measures "
                     f"are {', '.join(names)}"
                 )
+            measure = named
         answered = self.answered.get(run_id, [])
         known = {asked.question_id for asked in answered}
         for citation in based_on:
@@ -536,9 +539,8 @@ class Gate:
         comparison = compare(
             sql, self.schema, self.profile, self.glossary, measure, based_on, answered, question
         )
-        definition = next(
-            (m.definition for m in self.glossary.measures if m.name == comparison.measure), ""
-        )
+        counted = {measure, *(rate.measure for rate in comparison.rates)}
+        definition = " ".join(m.definition for m in self.glossary.measures if m.name in counted)
         prose = check_prose(
             text, records, question, [asked.reply for asked in answered], definition, sql
         )
@@ -550,7 +552,7 @@ class Gate:
                 "question": question,
                 "sql": sql.strip(),
                 "text": text,
-                "measure": comparison.measure,
+                "measure": measure,
                 "declined": declined,
                 "based_on": [citation.model_dump(mode="json") for citation in based_on],
                 "row_count": len(records),

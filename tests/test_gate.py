@@ -802,6 +802,35 @@ async def test_an_answer_runs_its_query_and_is_compared_checked_and_viewable(tmp
 
 
 @pytest.mark.anyio
+async def test_a_named_measure_with_no_rate_code_can_read_keeps_its_name_period_and_definition(
+    tmp_path: Path,
+):
+    sql = (
+        "SELECT COUNT(*) AS n FROM flights "
+        "WHERE FlightDate >= DATE '2026-07-01' AND FlightDate < DATE '2026-10-01'"
+    )
+    async with serving(RecordingEngine(), tmp_path) as url, agent(url, CODEX) as client:
+        arguments = {
+            "sql": sql,
+            "text": "12 arrived less than 15 minutes late.",
+            "measure": "On-time rate",
+        }
+        structured(await client.call_tool("answer", arguments))
+        async with asker(url) as http:
+            page = (await http.get("/runs/run-1/asker")).text
+            review = plain((await http.get("/runs/run-1/reviewer")).text)
+
+    line = log_lines(tmp_path)[-1]
+    assert [a["part"] for a in line["comparison"]["assumptions"]] == ["period", "period"]
+    assert [(n["written"], n["also_in"]) for n in line["prose"]] == [
+        ("12", []),
+        ("15", ["measure definition"]),
+    ]
+    assert "On-time rate, not confirmed as certified</button>" in page
+    assert "Measure: On-time rate, named by Codex, not confirmed by code" in review
+
+
+@pytest.mark.anyio
 async def test_a_later_answer_replaces_the_earlier_one_which_the_reviewer_still_sees(
     tmp_path: Path,
 ):

@@ -7,11 +7,11 @@ followed by `thousand`, `million` or `billion` is scaled first, and its shown di
 with it, so `13.6 million` matches 13,594,671. Rounding applies only to a value with a
 significant digit at or above the last digit shown; a smaller value matches only when equal, so
 `1` does not match 0.78 nor `0` match 0.12. A number that matches no result value is
-recorded with where else it appears: the question, the asker's replies, the definition of the
-certified measure the answer names, or the final query. One found in the definition or the query
-(the 15 of "less than 15 minutes", the 0 of `ArrDel15 = 0`) is noted, not flagged; any other is
-flagged, so a reviewer can tell a quoted figure from an invented one. Everything else about the
-text (its verdict, its wording) is not checked.
+recorded with where else it appears: the question, the asker's replies, the definition of a
+certified measure the agent names or the final query's rates are compared with, or the final
+query. One found in the definition or the query (the 15 of "less than 15 minutes", the 0 of
+`ArrDel15 = 0`) is noted, not flagged; any other is flagged, so a reviewer can tell a quoted figure
+from an invented one. Everything else about the text (its verdict, its wording) is not checked.
 """
 
 import re
@@ -71,8 +71,9 @@ def check_prose(
     query: str,
 ) -> tuple[ProseNumber, ...]:
     """Each number in `text`, years and calendar dates left out, checked against the numbers in
-    `rows`, in the order the text writes them. `definition` is the named measure's definition,
-    empty when the answer names none."""
+    `rows`, in the order the text writes them. `definition` is the definitions of the certified
+    measures the agent names or the final query's rates are compared with, empty when there is
+    none."""
     values = [value for row in rows for value in _numbers_in_row(row)]
     elsewhere: dict[Source, set[Decimal]] = {
         "question": _plain_numbers(question),

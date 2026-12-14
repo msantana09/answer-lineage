@@ -16,21 +16,27 @@ Each assumption gets one tag:
 - `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
 - `agent's choice`: nothing certified or cited backs it.
 
-The measure is read from the query's select list in the forms a rate is written in: an average
-of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0 END)`, `AVG(IF(c, 1, 0))`, `AVG(CAST(c AS
-INT))`), or a count of rows meeting a condition over a count of rows (`SUM(CASE ...) / COUNT(*)`,
-`COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1 END) / COUNT(*)`), each possibly scaled by
-a number, cast or rounded. The condition counted is compared with the certified top, term by term;
-what the rate is taken over (the query's filters, and a counted denominator) with the certified
+Every rate in the query's select lists is read, outermost select first, in the forms a rate is
+written in: an average of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0 END)`, `AVG(IF(c, 1,
+0))`, `AVG(CAST(c AS INT))`), or a count of rows meeting a condition over a count of rows
+(`SUM(CASE ...) / COUNT(*)`, `COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1 END) /
+COUNT(*)`), each possibly scaled by a number, cast or rounded. A rate written twice in one select,
+the same terms on top and underneath, is read once. Each rate's condition counted is compared with
+its measure's certified top, term by term; what the rate is taken over (the filters of its select
+and of the subqueries and CTEs that select reads, and a counted denominator) with the certified
 bottom. A difference is flagged, except one the asker's reply backs, which the receipt marks as
-following the asker. A query whose rate code cannot read is flagged for the reviewer to check by
-hand.
+following the asker. A query that names a measure but holds no rate code can read is flagged for
+the reviewer to check by hand.
 
-When the agent names no measure, the rate is compared with the certified measure whose condition
-counted on top it is, term for term, as written or turned around: a late share (`Cancelled = 0
-AND Diverted = 0 AND ArrDel15 = 1` over `Cancelled = 0 AND Diverted = 0`) is the On-time rate
-reversed, the rows underneath it does not count on top. Turning a term around takes a column the
-certified calculation compares with 0 or 1 as holding only those two values.
+Each rate's measure is the one whose condition counted on top it is, term for term, as written or
+turned around: a late share (`Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 1` over `Cancelled = 0
+AND Diverted = 0`) is the On-time rate reversed, the rows underneath it does not count on top.
+Turning a term around takes a column the certified calculation compares with 0 or 1 as holding
+only those two values. The measure the agent names is tried first, then every certified measure.
+When the agent names a measure and no rate counts it either way, the first rate that counts no
+certified measure, or the first rate when each counts one, is compared with the named one and its
+differences flagged; any other rate that counts no certified measure is compared with none. A
+named measure with no rate read still sets which filters are the period.
 """
 
 import calendar
@@ -89,17 +95,35 @@ class Assumption(BaseModel):
     """Differences from the certified measure or the cited reply, for the reviewer to judge."""
     notes: tuple[str, ...] = ()
     """Differences from the certified measure that the asker's reply backs."""
+    rate: int | None = None
+    """For the parts "rate: on top" and "rate: underneath", the index of their rate in
+    `Comparison.rates`; None for every other part."""
+
+
+class RateCheck(BaseModel):
+    """One rate of the final query's select lists and the certified measure it is compared
+    with."""
+
+    model_config = ConfigDict(frozen=True)
+
+    column: str | None
+    """The rate's alias in the select list; None when it has none."""
+    sql: str
+    measure: str | None
+    """The certified measure the rate counts or, for one rate, the measure the agent named (see
+    the module docstring); None when there is none."""
+    reversed: bool = False
+    """Whether the rate counts the rows the measure leaves out (a late share for the On-time
+    rate)."""
 
 
 class Comparison(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    measure: str | None
-    """The certified measure the agent named, or when it named none, the one its rate counts;
-    None when there is none."""
-    reversed: bool = False
-    """Whether the rate counts the rows the measure leaves out (a late share for the On-time
-    rate)."""
+    rates: tuple[RateCheck, ...] = ()
+    """Every rate of the final query, in the order of its select lists. An answer line written
+    before rates were read one by one holds `measure` and `reversed` instead, which this model
+    ignores."""
     assumptions: tuple[Assumption, ...]
     flags: tuple[str, ...]
     """Flags about the query as a whole: a rate that code cannot read, a measure named but not
@@ -127,9 +151,9 @@ def compare(
     columns."""
     tree = check_statement(sql, schema)
     replies = {asked.question_id: asked.reply for asked in answered}
-    measure = None
+    named = None
     if measure_name is not None:
-        measure = next(m for m in glossary.measures if m.name.lower() == measure_name.lower())
+        named = next(m for m in glossary.measures if m.name.lower() == measure_name.lower())
     date_columns = {_bare(column).lower() for column in profile.dates} | {
         name.lower()
         for m in glossary.measures
@@ -139,64 +163,83 @@ def compare(
     flags: list[str] = []
     assumptions: list[Assumption] = []
 
-    rate = _find_rate(tree)
-    top = _terms(rate.top) if rate else []
-    turned = False
-    if measure is None and rate is not None:
-        matched = _matched(glossary.measures, rate)
-        if matched is not None:
-            measure, top, turned = matched
-    selects = _reading_chain(rate.select if rate else _outer_select(tree))
-    conditions = [term for select in selects for term in _where_terms(select)]
-    period_columns = (
-        {name.lower() for name in (measure.calculation.period, *measure.calculation.period_parts)}
-        if measure
-        else set()
-    )
+    rates = _find_rates(tree)
+    picks = _picked(rates, named, glossary.measures)
+    measures: list[Measure] = []
+    for pick in picks:
+        if pick.measure is not None and pick.measure not in measures:
+            measures.append(pick.measure)
+    chains = [_reading_chain(rate.select) for rate in rates]
+    selects: list[exp.Select] = []
+    for chain in chains or [_reading_chain(_outer_select(tree))]:
+        selects += [select for select in chain if all(select is not s for s in selects)]
 
-    if measure is None:
-        if rate is not None:
-            assumptions.append(reader.assumption("rate: on top", rate.top))
-            if rate.bottom is not None:
-                assumptions.append(reader.assumption("rate: underneath", rate.bottom))
-    elif rate is None:
+    if named is not None and not rates:
         flags.append(
-            f"The agent names {measure.name}, but code could not read a rate in the query's "
+            f"The agent names {named.name}, but code could not read a rate in the query's "
             "select list; check by hand that it computes the stored calculation."
         )
-    else:
-        assumptions += _measure_parts(measure, rate, top, reader)
-        tables = {table.name.lower() for select in selects for table in _tables(select)}
+    for index, (rate, pick) in enumerate(zip(rates, picks, strict=True)):
+        if pick.measure is None:
+            parts = [reader.assumption("rate: on top", rate.top)]
+            if rate.bottom is not None:
+                parts.append(reader.assumption("rate: underneath", rate.bottom))
+        else:
+            parts = _measure_parts(pick.measure, rate, pick.top, reader)
+        assumptions += [part.model_copy(update={"rate": index}) for part in parts]
+    for measure in measures:
+        tables = {
+            table.name.lower()
+            for chain, pick in zip(chains, picks, strict=True)
+            if pick.measure == measure
+            for select in chain
+            for table in _tables(select)
+        }
         if _bare(measure.calculation.table) not in tables:
             flags.append(
                 f"{measure.name} is certified over {measure.calculation.table}; the query reads "
                 f"{', '.join(sorted(tables)) or 'no table'}."
             )
 
-    for term in conditions:
-        columns = _columns(term)
-        if columns and {column.lower() for column in columns} <= period_columns:
-            assumptions.append(reader.assumption("period", term))
-            continue
-        assumption = reader.assumption("filter", term)
-        if measure is not None and rate is not None:
-            difference = (
-                f"Narrows the flights counted underneath: {measure.name} is certified over "
-                f"{_bottom_words(measure)}."
+    dates = {_bare(column).lower() for column in profile.dates}
+    for select in selects:
+        narrowed = [
+            measure
+            for measure in measures
+            if any(
+                pick.measure == measure and any(select is s for s in chain)
+                for chain, pick in zip(chains, picks, strict=True)
             )
-            assumption = _with_difference(assumption, difference)
-            dates = {_bare(column).lower() for column in profile.dates}
-            if any(column.lower() in dates for column in columns):
-                assumption = assumption.model_copy(
-                    update={
-                        "flags": (
-                            *assumption.flags,
-                            f"Takes the period on {', '.join(columns)}; {measure.name} takes it "
-                            f"on {measure.calculation.period}.",
-                        )
-                    }
+        ]
+        periods = narrowed if rates or named is None else [named]
+        period_columns = {
+            name.lower()
+            for measure in periods
+            for name in (measure.calculation.period, *measure.calculation.period_parts)
+        }
+        for term in _where_terms(select):
+            columns = _columns(term)
+            if columns and {column.lower() for column in columns} <= period_columns:
+                assumptions.append(reader.assumption("period", term))
+                continue
+            assumption = reader.assumption("filter", term)
+            for measure in narrowed:
+                difference = (
+                    f"Narrows the flights counted underneath: {measure.name} is certified over "
+                    f"{_bottom_words(measure)}."
                 )
-        assumptions.append(assumption)
+                assumption = _with_difference(assumption, difference)
+                if any(column.lower() in dates for column in columns):
+                    assumption = assumption.model_copy(
+                        update={
+                            "flags": (
+                                *assumption.flags,
+                                f"Takes the period on {', '.join(columns)}; {measure.name} takes "
+                                f"it on {measure.calculation.period}.",
+                            )
+                        }
+                    )
+            assumptions.append(assumption)
 
     for select in selects:
         group = select.args.get("group")
@@ -222,33 +265,63 @@ def compare(
 
     flags += reader.unused_citations()
     return Comparison(
-        measure=measure.name if measure else None,
-        reversed=turned,
+        rates=tuple(
+            RateCheck(
+                column=rate.column,
+                sql=rate.sql,
+                measure=pick.measure.name if pick.measure else None,
+                reversed=pick.reversed,
+            )
+            for rate, pick in zip(rates, picks, strict=True)
+        ),
         assumptions=tuple(assumptions),
         flags=tuple(flags),
     )
 
 
-# The rate
+# The rates
 
 
 @dataclass(frozen=True)
 class _Rate:
     select: exp.Select
+    column: str | None
+    """The rate's alias in the select list; None when it has none."""
+    sql: str
     top: exp.Expr
     bottom: exp.Expr | None
     """The condition the denominator counts; None when it counts every row."""
 
 
-def _find_rate(tree: exp.Query) -> _Rate | None:
-    """The first rate in a select list, outermost select first."""
+def _find_rates(tree: exp.Query) -> list[_Rate]:
+    """Every rate in a select list, outermost select first; a rate with the same terms on top and
+    underneath as an earlier one of the same select is left out. One in another select is kept:
+    that select's filters narrow it."""
+    rates: list[_Rate] = []
     for select in tree.find_all(exp.Select):
+        seen: set[tuple[frozenset[str], frozenset[str] | None]] = set()
         for expression in select.expressions:
             rate = _rate(_unwrap(expression))
-            if rate is not None:
-                top, bottom = rate
-                return _Rate(select=select, top=top, bottom=bottom)
-    return None
+            if rate is None:
+                continue
+            top, bottom = rate
+            key = (
+                frozenset(_key(term) for term in _terms(top)),
+                None if bottom is None else frozenset(_key(term) for term in _terms(bottom)),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            rates.append(
+                _Rate(
+                    select=select,
+                    column=expression.alias or None,
+                    sql=_text(expression.unalias()),
+                    top=top,
+                    bottom=bottom,
+                )
+            )
+    return rates
 
 
 def _unwrap(expression: exp.Expr) -> exp.Expr:
@@ -323,21 +396,44 @@ def _is_number(expression: exp.Expr | None, value: int) -> bool:
     )
 
 
-def _matched(
-    measures: Sequence[Measure], rate: _Rate
-) -> tuple[Measure, list[exp.Expr], bool] | None:
-    """The certified measure a rate counts when the agent names none, the rate's top terms to
-    compare with it, and whether they are the rate turned around: a measure whose top is the
-    rate's, term for term, first; then one whose top is the rate's turned around."""
+@dataclass(frozen=True)
+class _Pick:
+    """The measure a rate is compared with, the rate's top terms to compare with the certified
+    top, and whether they are the rate turned around."""
+
+    measure: Measure | None
+    top: list[exp.Expr]
+    reversed: bool = False
+
+
+def _picked(
+    rates: Sequence[_Rate], named: Measure | None, measures: Sequence[Measure]
+) -> list[_Pick]:
+    """Each rate's measure: the named one as written or turned around; else any certified one,
+    the same way; else, when no rate counts the named one, the named one for the first rate left
+    and none for the others. When no rate counts the named one and none is left, the first rate
+    is compared with the named one, so a measure the agent names is never left out."""
+    picks = [None if named is None else _matched([named], rate) for rate in rates]
+    named_counted = any(pick is not None for pick in picks)
+    picks = [pick or _matched(measures, rate) for pick, rate in zip(picks, rates, strict=True)]
+    if named is not None and not named_counted and rates:
+        first = next((index for index, pick in enumerate(picks) if pick is None), 0)
+        picks[first] = _Pick(named, _terms(rates[first].top))
+    return [pick or _Pick(None, _terms(rate.top)) for pick, rate in zip(picks, rates, strict=True)]
+
+
+def _matched(measures: Sequence[Measure], rate: _Rate) -> _Pick | None:
+    """The first of `measures` whose top is the rate's, term for term; else the first whose top is
+    the rate's turned around; None when there is none."""
     found = _terms(rate.top)
     certified = [(m, _terms(exp.condition(m.calculation.top, dialect=DIALECT))) for m in measures]
     for measure, top in certified:
         if _same_terms(found, top):
-            return measure, found, False
+            return _Pick(measure, found)
     for measure, top in certified:
         turned = _turned_around(rate, top)
         if turned is not None and _same_terms(turned, top):
-            return measure, turned, True
+            return _Pick(measure, turned, reversed=True)
     return None
 
 
