@@ -10,6 +10,24 @@ the gate reads it, never writes it for the agent, runs the one query the agent a
 records what that answer assumes: which parts match a certified definition, which rest on what the
 person asking said, and which the agent chose on its own.
 
+## What the asker sees
+
+![An answer to "how often are evening flights out of denver late?" with its tags and details](docs/receipt.jpg)
+
+Someone asked how often evening flights out of Denver are late. Claude asked which departure times
+count as evening, offering three ranges, and the asker picked 5 pm to midnight. The answer's tags
+come from the gate's reading of the final query, not from Claude:
+
+- **Certified: On-time rate, reversed.** The late share counts late arrivals, the reverse of what
+  the certified on-time rate counts.
+- **Certified: On-time rate.** The query also computes the certified measure as signed off.
+- **You said.** The 5 pm and midnight bounds match the asker's reply.
+- **Claude's own choices: 2.** Leaving cancelled and diverted flights out of the late share
+  differs from the certified measure, and nobody asked for it; reading "Denver" as the airport
+  code `DEN` is Claude's call too.
+
+Highlighted numbers were found in the final query's result; a dotted one was not.
+
 ## How it works
 
 - **The gate** is an [MCP](https://modelcontextprotocol.io) server and holds the only warehouse
@@ -30,8 +48,9 @@ person asking said, and which the agent chose on its own.
   measure the agent names, or the certified measure it counts, or counts the reverse of (a late
   share against the on-time rate).
 - **The number check** flags every number in the agent's written answer that is not in the final
-  query's result. One taken from the certified measure's definition or the final query (the 15 of
-  "less than 15 minutes") is noted instead.
+  query's result, leaving out years, dates and clock times. One taken from the certified measure's
+  definition, the final query (the 15 of "less than 15 minutes") or a figure an earlier query of
+  the run computed is noted instead.
 - **Two views** come from the gate's log: the asker's (the answer and what it assumes) and the
   reviewer's (the same, plus the flags, the final query and every search, question and query the
   agent made).
@@ -42,14 +61,44 @@ US airline flights from the BTS Marketing Carrier On-Time Performance monthly fi
 Databricks as one typed table of flights (every published column, one row per flight) and three
 lookup tables: carriers, airports and cancellation codes.
 
-## Status
+## Run it
 
-Phase 1 is under construction; the first question has not yet run end to end against the live
-warehouse. The gate, `python -m answer_lineage.gate`, serves `search_glossary`, `lookup`, `ask`,
-`run_query` and `answer` to agents holding its tokens, and appends every call, with the rows the
-agent saw, to a log outside the checkout. `scripts/ask.sh '<question>'` asks Claude a question
-through the gate and `scripts/ask_codex.sh '<question>'` asks Codex; `scripts/reply.sh` answers
-the agent's questions; `scripts/views.sh <run id>` opens the run's two views.
+The flights tables are loaded by the notebook in `loader/`. Copy `.env.template` to `.env`, fill
+in the Databricks workspace, warehouse and service principal, and start the gate on the machine
+that holds that login. It reads its settings from the environment:
+
+```sh
+uv run --env-file .env python -m answer_lineage.gate
+```
+
+The gate serves `search_glossary`, `lookup`, `ask`, `run_query` and `answer` to agents holding its
+tokens, and appends every call, with the rows the agent saw, to a log outside the checkout.
+
+### In a browser
+
+The gate serves a page to ask a question, follow the agent as it works, answer what it asks you
+and read the answer. The agents run where Claude Code or Codex is installed, through
+`scripts/serve_ui_runs.sh`; that can be another machine than the gate's.
+
+With the gate on port 8471 (`ANSWER_LINEAGE_GATE_PORT`):
+
+1. If the gate runs elsewhere, forward its port:
+   `ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8471:127.0.0.1:8471 <gate host>`
+2. Start the runner at the checkout's root: `scripts/serve_ui_runs.sh` runs Claude;
+   `scripts/serve_ui_runs.sh --agent codex` runs Codex.
+3. Open http://127.0.0.1:8471
+
+The runner takes each question as it arrives and runs it at once, so several can run together;
+each run's events go to `runs/ui/events/`, and the run's page names the agent that took it. Stop
+it with Ctrl-C: the runs it started stop and show as failed, unless their agent had already
+answered. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
+stops at the first question it does not know, which ends that run.
+
+### From a terminal
+
+`scripts/ask.sh '<question>'` asks Claude a question through the gate and
+`scripts/ask_codex.sh '<question>'` asks Codex; `scripts/reply.sh` answers the agent's questions;
+`scripts/views.sh <run id>` opens the run's two views.
 
 `scripts/run_questions.sh questions/flights.json` runs every question of the flights question
 file through Claude Code (Opus 5.5) and then Codex (GPT-6.2 Sol, high effort), each with the
@@ -74,23 +123,6 @@ The report reads only the question file and the run directory's `runs.jsonl`, `f
 uv run python -m answer_lineage.report questions/flights.json runs/<UTC date> > runs/<UTC date>/report.md
 ```
 
-## Use it in a browser
-
-The gate serves a page to ask a question, follow the agent as it works, answer what it asks you
-and read the answer. The gate runs on one machine; the agents run on the machine
-you browse from, through `scripts/serve_ui_runs.sh`.
-
-1. Forward the gate's port: `ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8471:127.0.0.1:8471 <gate host>`
-2. Start the runner in a terminal at the checkout's root: `scripts/serve_ui_runs.sh` runs
-   Claude; `scripts/serve_ui_runs.sh --agent codex` runs Codex.
-3. Open http://127.0.0.1:8471
-
-The runner takes each question as it arrives and runs it at once, so several can run together;
-each run's events go to `runs/ui/events/`, and the run's page names the agent that took it. Stop
-it with Ctrl-C: the runs it started stop and show as failed, unless their agent had already
-answered. Do not ask in the browser while `scripts/run_questions.sh` runs: its stand-in asker
-stops at the first question it does not know, which ends that run.
-
 ## Layout
 
 | Path | Holds |
@@ -104,6 +136,7 @@ stops at the first question it does not know, which ends that run.
 | `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views, running the questions asked in the browser |
 | `questions/` | The question files the runs take: per question its `id`, `level`, `question`, `intended_meaning` (what its asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data cannot answer it, `reference_sql`: one row of the values a right answer states, where a column named `<x>_percent` is a share in percent (stated only with `%` or `percent`) and a column named `<x>_name` is the name that may state column `<x>`'s code |
 | `gate.json`, `codex.toml` | How Claude Code and Codex reach the gate, with its tools only |
+| `docs/` | The README's screenshot |
 | `.env.template` | The settings the gate and the launchers read |
 
 ## Development
