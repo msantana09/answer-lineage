@@ -21,12 +21,29 @@ def compared(
     measure: str | None = "On-time rate",
     citations: tuple[Citation, ...] = (Citation(question_id="q1", columns=("FlightDate",)),),
     answered: tuple[Answered, ...] = (SUMMER,),
+    question: str = "What was the on-time rate this summer?",
 ) -> Comparison:
-    return compare(sql, SCHEMA, PROFILE, GLOSSARY, measure, citations, answered)
+    return compare(sql, SCHEMA, PROFILE, GLOSSARY, measure, citations, answered, question)
 
 
 def tags(comparison: Comparison) -> list[tuple[str, str]]:
     return [(assumption.part, assumption.tag) for assumption in comparison.assumptions]
+
+
+def test_dates_in_the_asker_s_question_are_theirs_and_other_values_stay_the_agent_s() -> None:
+    sql = (
+        f"SELECT {ON_TIME} AS on_time FROM flights "
+        "WHERE Origin = 'LGA' AND Year = 2025 AND Month = 3"
+    )
+    comparison = compared(
+        sql, citations=(), answered=(), question="what was the on-time rate at lga in march 2025"
+    )
+
+    assert [(a.sql, a.tag, a.question_id) for a in comparison.assumptions[1:]] == [
+        ("Origin = 'LGA'", "agent's choice", None),
+        ("Year = 2025", "you said", None),
+        ("Month = 3", "you said", None),
+    ]
 
 
 def test_the_certified_rate_over_the_asker_s_months_has_no_flag() -> None:

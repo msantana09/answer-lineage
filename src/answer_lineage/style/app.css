@@ -187,6 +187,9 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
 .kv{font-size:14px;padding:10px 0;border-top:1px solid var(--line-soft)}
 .kv .k{color:var(--ink2);font-size:13px;margin-bottom:2px}
 .kv code{background:var(--chip);border-radius:4px;padding:1px 4px}
+.own{margin:2px 0 0;padding-left:18px}
+.own li{margin:3px 0}
+.own .term{color:var(--ink2);font-size:13px;margin-left:6px}
 .warn{display:inline-block;font-size:12px;font-weight:500;border:1px solid var(--amber-line);
   color:#7a5500;border-radius:4px;padding:0 6px;margin-left:4px}
 .nums{width:100%;border-collapse:collapse;font-size:14px}

@@ -104,6 +104,44 @@ def test_each_flag_sits_in_the_row_it_concerns_and_query_wide_ones_under_the_mea
     assert QUESTION_ID not in section
 
 
+def test_dates_from_the_question_are_credited_to_it_and_the_agent_s_choices_are_listed() -> None:
+    def assumption(sql: str, column: str, tag: str) -> dict[str, Any]:
+        part = "filter" if tag == "agent's choice" else "period"
+        return {"part": part, "sql": sql, "columns": [column], "tag": tag, "question_id": None}
+
+    question = "What was the on-time rate at LGA in March 2025?"
+    line = answer(
+        question=question,
+        based_on=[],
+        comparison={
+            "measure": "On-time rate",
+            "assumptions": [
+                {**assumption(ON_TOP, "ArrDel15", "certified"), "part": "rate: on top"},
+                assumption("Origin = 'LGA'", "flights.Origin", "agent's choice"),
+                assumption("Year = 2025", "flights.Year", "you said"),
+                assumption("Month = 3", "flights.Month", "you said"),
+            ],
+            "flags": [],
+        },
+    )
+    for a in line["comparison"]["assumptions"]:
+        a.update(flags=[], notes=[])
+
+    asker = asker_view([line], GLOSSARY)
+    reviewer = reviewer_view([line], GLOSSARY)
+
+    assert f"You said: “{question}”</button>" in asker
+    assert f'<div class="k">Your question</div>“{question}”' in asker
+    assert (
+        '<ul class="own"><li><code>Origin = &#x27;LGA&#x27;</code> '
+        '<span class="term">Origin airport</span></li></ul>'
+    ) in asker
+    table = reviewer.split('<table class="data">')[1].split("</table>")[0]
+    year = next(row for row in table.split("<tr>") if "Year = 2025" in row)
+    origin = next(row for row in table.split("<tr>") if "Origin = " in row)
+    assert f"“{question}”" in year and question not in origin
+
+
 def test_the_header_counts_flags_and_numbers_not_in_the_result_apart() -> None:
     page = reviewer_view([ask(), answer()], GLOSSARY)
 

@@ -534,7 +534,7 @@ class Gate:
         records = self._run(tree)
         rows = envelope(records)
         comparison = compare(
-            sql, self.schema, self.profile, self.glossary, measure, based_on, answered
+            sql, self.schema, self.profile, self.glossary, measure, based_on, answered, question
         )
         definition = next(
             (m.definition for m in self.glossary.measures if m.name == comparison.measure), ""

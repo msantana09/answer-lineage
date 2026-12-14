@@ -6,7 +6,10 @@ Each assumption gets one tag:
 - `certified`: it is the certified measure's stored calculation, term for term.
 - `you said`: the agent cites the asker's reply for the columns it rests on, and every value it
   compares with (a date, a number, a code) is found in that reply; a strict bound counts as the
-  last value it lets in, so `FlightDate < '2026-09-01'` is August 31.
+  last value it lets in, so `FlightDate < '2026-09-01'` is August 31. A date condition the agent
+  cites no reply for is the asker's too when every value it compares with is found in the
+  question they asked. Other values found in the question stay the agent's choice: "at LGA"
+  does not say whether the flights leave or reach LGA.
 - `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
 - `agent's choice`: nothing certified or cited backs it.
 
@@ -71,7 +74,8 @@ class Assumption(BaseModel):
     columns: tuple[str, ...]
     tag: Tag
     question_id: str | None = None
-    """The cited question, for `you said` and `you said, not confirmed`."""
+    """The cited question, for `you said` and `you said, not confirmed`; None on `you said` when
+    the asker's own question backs it."""
     flags: tuple[str, ...] = ()
     """Differences from the certified measure or the cited reply, for the reviewer to judge."""
     notes: tuple[str, ...] = ()
@@ -101,15 +105,24 @@ def compare(
     measure_name: str | None,
     citations: Sequence[Citation],
     answered: Sequence[Answered],
+    question: str,
 ) -> Comparison:
     """Read the final query's assumptions and tag and flag each; the query must pass the
-    statement check."""
+    statement check. `question` is the question the asker asked.
+
+    The date columns are those the ledger measures as dates and every certified measure's period
+    columns."""
     tree = check_statement(sql, schema)
-    replies = {question.question_id: question.reply for question in answered}
+    replies = {asked.question_id: asked.reply for asked in answered}
     measure = None
     if measure_name is not None:
         measure = next(m for m in glossary.measures if m.name.lower() == measure_name.lower())
-    reader = _Reader(replies, citations)
+    date_columns = {_bare(column).lower() for column in profile.dates} | {
+        name.lower()
+        for m in glossary.measures
+        for name in (m.calculation.period, *m.calculation.period_parts)
+    }
+    reader = _Reader(replies, citations, question, date_columns)
     flags: list[str] = []
     assumptions: list[Assumption] = []
 
@@ -435,11 +448,21 @@ _MONTH_FUNCTIONS = ("month", "months")
 
 
 class _Reader:
-    """Tags assumptions from the agent's citations and confirms them against the replies."""
+    """Tags assumptions from the agent's citations and confirms them against the replies, and
+    credits an uncited date condition to the asker's question when the question holds its
+    values."""
 
-    def __init__(self, replies: Mapping[str, str], citations: Iterable[Citation]) -> None:
+    def __init__(
+        self,
+        replies: Mapping[str, str],
+        citations: Iterable[Citation],
+        question: str,
+        date_columns: set[str],
+    ) -> None:
         self.replies = replies
         self.citations = list(citations)
+        self.question = question
+        self.date_columns = date_columns
         self.used: set[int] = set()
 
     def assumption(self, part: Part, expression: exp.Expr) -> Assumption:
@@ -472,6 +495,9 @@ class _Reader:
                 question_id=citation.question_id,
                 flags=(f"The agent cites the asker for this, but {reason}.",),
             )
+        dated = bool(columns) and {_bare(c).lower() for c in columns} <= self.date_columns
+        if dated and _confirmed(expression, self.question):
+            return Assumption(part=part, sql=sql, columns=columns, tag="you said")
         return Assumption(part=part, sql=sql, columns=columns, tag="agent's choice")
 
     def unused_citations(self) -> list[str]:

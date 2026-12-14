@@ -272,8 +272,8 @@ def check_line(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
 
 def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
     """The tags under an answer, from its comparison: the certified measure, each reply its
-    final query rests on, and the count of the agent's own choices. Each opens the details panel
-    at "What this answer rests on" (`data-go="rests"`)."""
+    final query rests on, the asker's question when it does, and the count of the agent's own
+    choices. Each opens the details panel at "What this answer rests on" (`data-go="rests"`)."""
     comparison = answer["comparison"]
     measure = comparison["measure"]
     if measure is None:
@@ -287,6 +287,8 @@ def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
         if ask["question_id"] in cited:
             said = "You said" if cited[ask["question_id"]] else "You said, not confirmed"
             tags.append(f"{said}: “{ask['reply']['words']}”")
+    if _from_question(comparison):
+        tags.append(f"You said: “{answer['question']}”")
     if comparison["assumptions"]:
         choices = _choices(comparison)
         tags.append(f"{agent}'s own choices: {choices or 'none'}")
@@ -301,7 +303,8 @@ def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
 def rests_html(answer: Line, lines: Sequence[Line], glossary: Glossary, agent: str) -> str:
     """The body of "What this answer rests on": the certified measure and its definition, every
     question the agent asked with the reply (marked when the final query cites it without code
-    confirming it), and the count of the agent's own choices."""
+    confirming it), the asker's question when the final query rests on it, and each of the
+    agent's own choices with the glossary terms for its columns."""
     comparison = answer["comparison"]
     name = escape(agent)
     measure = comparison["measure"]
@@ -331,19 +334,45 @@ def rests_html(answer: Line, lines: Sequence[Line], glossary: Glossary, agent: s
         blocks.append(_kv("Your answer", said))
     if not asks:
         blocks.append(_kv("Your answers", f"{name} asked you nothing."))
-    choices = _choices(comparison)
+    if _from_question(comparison):
+        blocks.append(_kv("Your question", f"“{escape(answer['question'])}”"))
     if not comparison["assumptions"]:
         blocks.append(_kv("Conditions", f"No conditions were found in {name}'s final query."))
-    else:
-        blocks.append(
-            _kv(
-                f"{name}'s own choices",
-                f"{choices}. Each is listed under the last step of What {name} did."
-                if choices
-                else "None",
-            )
+        return "".join(blocks)
+    chosen = [a for a in comparison["assumptions"] if a["tag"] == "agent's choice"]
+    items = "".join(
+        f"<li><code>{escape(a['sql'])}</code>"
+        + "".join(
+            f' <span class="term">{escape(term)}</span>'
+            for term in glossary_terms(a["columns"], glossary)
         )
+        + "</li>"
+        for a in chosen
+    )
+    blocks.append(
+        _kv(f"{name}'s own choices", f'<ul class="own">{items}</ul>' if chosen else "None")
+    )
     return "".join(blocks)
+
+
+def glossary_terms(columns: Sequence[str], glossary: Glossary) -> list[str]:
+    """The glossary term naming each column, the one with the fewest columns where several do.
+    A column written `table.column` matches exactly; a bare one matches by its name."""
+    named: list[str] = []
+    for column in columns:
+        bare = "." not in column
+        matching = [
+            term
+            for term in glossary.terms
+            if any(
+                (listed.rsplit(".", 1)[-1] == column) if bare else (listed == column)
+                for listed in term.columns
+            )
+        ]
+        term = min(matching, key=lambda t: len(t.columns), default=None)
+        if term is not None and term.name not in named:
+            named.append(term.name)
+    return named
 
 
 def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
@@ -564,6 +593,13 @@ def _cited(comparison: Mapping[str, Any]) -> dict[str, bool]:
             confirmed = a["tag"] != "you said, not confirmed"
             cited[question_id] = cited.get(question_id, True) and confirmed
     return cited
+
+
+def _from_question(comparison: Mapping[str, Any]) -> bool:
+    """Whether an assumption of the final query rests on the asker's question itself."""
+    return any(
+        a["tag"] == "you said" and a.get("question_id") is None for a in comparison["assumptions"]
+    )
 
 
 def _choices(comparison: Mapping[str, Any]) -> int:

@@ -30,6 +30,7 @@ from answer_lineage.parts import (
     STATUS_WORDS,
     answer_text_html,
     check_line,
+    glossary_terms,
     numbers_html,
     rests_html,
     rows_table,
@@ -154,7 +155,7 @@ def reviewer_view(lines: Sequence[Line], glossary: Glossary, *, asked_here: bool
     )
     header = _header(answer, agent, declined)
     asked = _asked(asks, agent)
-    table = _asked_defined_executed(answer["comparison"], asks, glossary, agent)
+    table = _asked_defined_executed(answer["comparison"], answer["question"], asks, glossary, agent)
     text = _answer(answer, agent, declined)
     result = _card("Result", rows_table(answer["answer"]))
     final = _card("Final query", sql_html(answer["sql"]))
@@ -242,11 +243,16 @@ def _asked(asks: Sequence[Line], agent: str) -> str:
 
 
 def _asked_defined_executed(
-    comparison: Mapping[str, Any], asks: Sequence[Line], glossary: Glossary, agent: str
+    comparison: Mapping[str, Any],
+    question: str,
+    asks: Sequence[Line],
+    glossary: Glossary,
+    agent: str,
 ) -> str:
     """The measure line and the flags about the whole query under it, then one row per assumption:
-    its part, the reply it cites, the certified fragment for its part, the executed fragment with
-    its glossary terms, flags and notes, and its source."""
+    its part, the reply it cites (or the asker's question, when that backs it), the certified
+    fragment for its part, the executed fragment with its glossary terms, flags and notes, and its
+    source."""
     name = comparison["measure"]
     measure = None if name is None else next(m for m in glossary.measures if m.name == name)
     certified = any(a["tag"] == "certified" for a in comparison["assumptions"])
@@ -258,10 +264,14 @@ def _asked_defined_executed(
     replies = {ask["question_id"]: ask["reply"]["words"] for ask in asks}
     rows = []
     for a in comparison["assumptions"]:
-        reply = replies.get(a.get("question_id"))
+        question_id = a.get("question_id")
+        if question_id is not None:
+            reply = replies.get(question_id)
+        else:
+            reply = question if a["tag"] == "you said" else None
         cited = "" if reply is None else f"“{escape(reply)}”"
         executed = f"<code>{escape(a['sql'])}</code>"
-        terms = _terms(a["columns"], glossary)
+        terms = glossary_terms(a["columns"], glossary)
         if terms:
             executed += f'<p class="note">{escape(", ".join(terms))}</p>'
         executed += "".join(_flag(flag, asks) for flag in a["flags"])
@@ -327,26 +337,6 @@ def _period(calculation: Calculation) -> str:
         parts = ", ".join(f"<code>{escape(part)}</code>" for part in calculation.period_parts)
         period += f" (or {parts})"
     return period
-
-
-def _terms(columns: Sequence[str], glossary: Glossary) -> list[str]:
-    """The glossary term naming each column, the one with the fewest columns where several do.
-    A column written `table.column` matches exactly; a bare one matches by its name."""
-    named: list[str] = []
-    for column in columns:
-        bare = "." not in column
-        matching = [
-            term
-            for term in glossary.terms
-            if any(
-                (listed.rsplit(".", 1)[-1] == column) if bare else (listed == column)
-                for listed in term.columns
-            )
-        ]
-        term = min(matching, key=lambda t: len(t.columns), default=None)
-        if term is not None and term.name not in named:
-            named.append(term.name)
-    return named
 
 
 def _source(tag: str, agent: str) -> str:
