@@ -17,12 +17,16 @@ person asking said, and which the agent chose on its own.
   column or code value, ask the person who asked what they mean (with options), run a query to
   explore, and answer with one final query, or decline when the data cannot answer.
 - **The glossary** defines the business terms the data supports and the certified measures, each
-  with a stored calculation a person signed off once.
+  with a stored calculation a person signed off once. It is kept as files in `glossary/`.
+  Databricks offers the same pieces inside Unity Catalog:
+  [metric views](https://docs.databricks.com/aws/en/metric-views) for certified measures and
+  [Pages](https://learn.microsoft.com/en-us/azure/databricks/uc-semantics/pages) for business terms.
 - **The statement check** parses each query before it runs and refuses anything that is not one
   read query over the tables it serves.
 - **The comparison** reads the final query's assumptions from the parsed query, never from its
   text and never by a model, and tags each one certified, "you said" (confirmed against the
-  asker's reply) or the agent's choice. A difference from the certified calculation is flagged.
+  asker's reply, or a date the question names) or the agent's choice. A difference from the
+  certified calculation is flagged.
 - **The number check** flags every number in the agent's written answer that is not in the final
   query's result. One taken from the certified measure's definition or the final query (the 15 of
   "less than 15 minutes") is noted instead.
