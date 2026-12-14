@@ -20,13 +20,18 @@ Every rate in the query's select lists is read, outermost select first, in the f
 written in: an average of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0 END)`, `AVG(IF(c, 1,
 0))`, `AVG(CAST(c AS INT))`), or a count of rows meeting a condition over a count of rows
 (`SUM(CASE ...) / COUNT(*)`, `COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1 END) /
-COUNT(*)`), each possibly scaled by a number, cast or rounded. A rate written twice in one select,
-the same terms on top and underneath, is read once. Each rate's condition counted is compared with
-its measure's certified top, term by term; what the rate is taken over (the filters of its select
-and of the subqueries and CTEs that select reads, and a counted denominator) with the certified
-bottom. A difference is flagged, except one the asker's reply backs, which the receipt marks as
-following the asker. A query that names a measure but holds no rate code can read is flagged for
-the reviewer to check by hand.
+COUNT(*)`), each possibly scaled by a number, cast or rounded. A 0/1 column (one a certified
+calculation compares with 0 or 1) stands for its own indicator, so `AVG(ArrDel15)` and
+`SUM(ArrDel15) / COUNT(*)` count `ArrDel15 = 1`; a count of a column counts the rows where it is
+not null. A filter the rate reads that a measure's top counts narrows the rows on top and
+underneath alike, so `SUM(ArrDel15) / COUNT(*) ... WHERE Cancelled = 0 AND Diverted = 0` is read
+as the late share below, and the filter is compared as part of the rate. A rate written twice in
+one select, the same terms on top and underneath, is read once. Each rate's condition counted is
+compared with its measure's certified top, term by term; what the rate is taken over (the filters
+of its select and of the subqueries and CTEs that select reads, and a counted denominator) with
+the certified bottom. A difference is flagged, except one the asker's reply backs, which the
+receipt marks as following the asker. A query that names a measure but holds no rate code can
+read is flagged for the reviewer to check by hand.
 
 Each rate's measure is the one whose condition counted on top it is, term for term, as written or
 turned around: a late share (`Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 1` over `Cancelled = 0
@@ -163,7 +168,14 @@ def compare(
     flags: list[str] = []
     assumptions: list[Assumption] = []
 
-    rates = _find_rates(tree)
+    flag_columns = {
+        column
+        for m in glossary.measures
+        for side in (m.calculation.top, m.calculation.bottom)
+        if side is not None
+        for column in _flag_columns(_terms(exp.condition(side, dialect=DIALECT)))
+    }
+    rates = _find_rates(tree, flag_columns)
     picks = _picked(rates, named, glossary.measures)
     measures: list[Measure] = []
     for pick in picks:
@@ -185,7 +197,7 @@ def compare(
             if rate.bottom is not None:
                 parts.append(reader.assumption("rate: underneath", rate.bottom))
         else:
-            parts = _measure_parts(pick.measure, rate, pick.top, reader)
+            parts = _measure_parts(pick, rate, reader)
         assumptions += [part.model_copy(update={"rate": index}) for part in parts]
     for measure in measures:
         tables = {
@@ -203,14 +215,8 @@ def compare(
 
     dates = {_bare(column).lower() for column in profile.dates}
     for select in selects:
-        narrowed = [
-            measure
-            for measure in measures
-            if any(
-                pick.measure == measure and any(select is s for s in chain)
-                for chain, pick in zip(chains, picks, strict=True)
-            )
-        ]
+        reading = [index for index, chain in enumerate(chains) if any(select is s for s in chain)]
+        narrowed = [m for m in measures if any(picks[index].measure == m for index in reading)]
         periods = narrowed if rates or named is None else [named]
         period_columns = {
             name.lower()
@@ -218,12 +224,19 @@ def compare(
             for name in (measure.calculation.period, *measure.calculation.period_parts)
         }
         for term in _where_terms(select):
+            unfolded = [
+                index for index in reading if all(term is not t for t in picks[index].folded)
+            ]
+            if reading and not unfolded:
+                continue
             columns = _columns(term)
             if columns and {column.lower() for column in columns} <= period_columns:
                 assumptions.append(reader.assumption("period", term))
                 continue
             assumption = reader.assumption("filter", term)
-            for measure in narrowed:
+            for measure in [
+                m for m in measures if any(picks[index].measure == m for index in unfolded)
+            ]:
                 difference = (
                     f"Narrows the flights counted underneath: {measure.name} is certified over "
                     f"{_bottom_words(measure)}."
@@ -293,15 +306,16 @@ class _Rate:
     """The condition the denominator counts; None when it counts every row."""
 
 
-def _find_rates(tree: exp.Query) -> list[_Rate]:
+def _find_rates(tree: exp.Query, flags: set[str]) -> list[_Rate]:
     """Every rate in a select list, outermost select first; a rate with the same terms on top and
     underneath as an earlier one of the same select is left out. One in another select is kept:
-    that select's filters narrow it."""
+    that select's filters narrow it. `flags` are the 0/1 columns, whose sum counts the rows where
+    they are 1."""
     rates: list[_Rate] = []
     for select in tree.find_all(exp.Select):
         seen: set[tuple[frozenset[str], frozenset[str] | None]] = set()
         for expression in select.expressions:
-            rate = _rate(_unwrap(expression))
+            rate = _rate(_unwrap(expression), flags)
             if rate is None:
                 continue
             top, bottom = rate
@@ -337,24 +351,26 @@ def _unwrap(expression: exp.Expr) -> exp.Expr:
             return expression
 
 
-def _rate(expression: exp.Expr) -> tuple[exp.Expr, exp.Expr | None] | None:
+def _rate(expression: exp.Expr, flags: set[str]) -> tuple[exp.Expr, exp.Expr | None] | None:
     if isinstance(expression, exp.Avg):
-        top = _indicator(_unwrap(expression.this))
+        top = _indicator(_unwrap(expression.this), flags)
         return None if top is None else (top, None)
     if isinstance(expression, exp.Div):
-        top = _counted(_unwrap(expression.left))
+        top = _counted(_unwrap(expression.left), flags)
         if top is None:
             return None
         denominator = _unwrap(expression.right)
         if _counts_every_row(denominator):
             return top, None
-        bottom = _counted(denominator)
+        bottom = _counted(denominator, flags)
         return None if bottom is None else (top, bottom)
     return None
 
 
-def _indicator(expression: exp.Expr) -> exp.Expr | None:
-    """The condition of a 1-when-true, 0-otherwise expression."""
+def _indicator(expression: exp.Expr, flags: set[str]) -> exp.Expr | None:
+    """The condition of a 1-when-true, 0-otherwise expression; a 0/1 column is `column = 1`."""
+    if isinstance(expression, exp.Column) and expression.name.lower() in flags:
+        return exp.EQ(this=expression.copy(), expression=exp.Literal.number(1))
     if isinstance(expression, exp.Case) and len(expression.args.get("ifs") or []) == 1:
         branch = expression.args["ifs"][0]
         if _is_number(branch.args.get("true"), 1) and _is_number(expression.args.get("default"), 0):
@@ -367,10 +383,11 @@ def _indicator(expression: exp.Expr) -> exp.Expr | None:
     return None
 
 
-def _counted(expression: exp.Expr) -> exp.Expr | None:
-    """The condition a count of matching rows counts."""
+def _counted(expression: exp.Expr, flags: set[str]) -> exp.Expr | None:
+    """The condition a count of matching rows counts; a count of a column counts the rows where
+    it is not null."""
     if isinstance(expression, exp.Sum):
-        return _indicator(_unwrap(expression.this))
+        return _indicator(_unwrap(expression.this), flags)
     if isinstance(expression, exp.CountIf):
         return expression.this
     if isinstance(expression, exp.Count):
@@ -378,6 +395,8 @@ def _counted(expression: exp.Expr) -> exp.Expr | None:
         if isinstance(inner, exp.Case) and len(inner.args.get("ifs") or []) == 1:
             if inner.args.get("default") is None:
                 return inner.args["ifs"][0].this
+        if isinstance(inner, exp.Column):
+            return exp.Not(this=exp.Is(this=inner.copy(), expression=exp.Null()))
     return None
 
 
@@ -399,11 +418,14 @@ def _is_number(expression: exp.Expr | None, value: int) -> bool:
 @dataclass(frozen=True)
 class _Pick:
     """The measure a rate is compared with, the rate's top terms to compare with the certified
-    top, and whether they are the rate turned around."""
+    top, and whether they are the rate turned around. `folded` are the filters the rate reads
+    that the certified top counts: they narrow the rows on top and underneath alike, so they are
+    compared as part of the rate, not as filters."""
 
     measure: Measure | None
     top: list[exp.Expr]
     reversed: bool = False
+    folded: tuple[exp.Expr, ...] = ()
 
 
 def _picked(
@@ -424,16 +446,29 @@ def _picked(
 
 def _matched(measures: Sequence[Measure], rate: _Rate) -> _Pick | None:
     """The first of `measures` whose top is the rate's, term for term; else the first whose top is
-    the rate's turned around; None when there is none."""
-    found = _terms(rate.top)
-    certified = [(m, _terms(exp.condition(m.calculation.top, dialect=DIALECT))) for m in measures]
-    for measure, top in certified:
-        if _same_terms(found, top):
-            return _Pick(measure, found)
-    for measure, top in certified:
-        turned = _turned_around(rate, top)
-        if turned is not None and _same_terms(turned, top):
-            return _Pick(measure, turned, reversed=True)
+    the rate's turned around; None when there is none. The filters the rate reads that a
+    measure's top counts are taken as part of the rate, on top and underneath."""
+    where = [term for select in _reading_chain(rate.select) for term in _where_terms(select)]
+    candidates: list[
+        tuple[Measure, list[exp.Expr], list[exp.Expr], list[exp.Expr], tuple[exp.Expr, ...]]
+    ] = []
+    for measure in measures:
+        certified = _terms(exp.condition(measure.calculation.top, dialect=DIALECT))
+        keys = {_key(term) for term in certified}
+        top = _terms(rate.top)
+        shared: list[exp.Expr] = []
+        for term in where:
+            if _key(term) in keys and _key(term) not in {_key(t) for t in [*top, *shared]}:
+                shared.append(term)
+        bottom = [*(_terms(rate.bottom) if rate.bottom is not None else []), *shared]
+        candidates.append((measure, certified, [*top, *shared], bottom, tuple(shared)))
+    for measure, certified, top, _, folded in candidates:
+        if _same_terms(top, certified):
+            return _Pick(measure, top, folded=folded)
+    for measure, certified, top, bottom, folded in candidates:
+        turned = _turned_around(top, bottom, certified)
+        if turned is not None and _same_terms(turned, certified):
+            return _Pick(measure, turned, reversed=True, folded=folded)
     return None
 
 
@@ -441,25 +476,30 @@ def _same_terms(found: Sequence[exp.Expr], certified: Sequence[exp.Expr]) -> boo
     return {_key(term) for term in found} == {_key(term) for term in certified}
 
 
-def _turned_around(rate: _Rate, certified: Sequence[exp.Expr]) -> list[exp.Expr] | None:
+def _turned_around(
+    top: Sequence[exp.Expr], underneath: Sequence[exp.Expr], certified: Sequence[exp.Expr]
+) -> list[exp.Expr] | None:
     """The top of the rate that counts the rows underneath that this one does not: the terms
     underneath, and the one top term outside them reversed. None when more than one top term
     lies outside, or that term cannot be reversed: a comparison of a column with 0 or 1 reverses
     only when the certified terms compare that column with 0 or 1."""
-    underneath = _terms(rate.bottom) if rate.bottom is not None else []
     below = {_key(term) for term in underneath}
-    outside = [term for term in _terms(rate.top) if _key(term) not in below]
+    outside = [term for term in top if _key(term) not in below]
     if len(outside) != 1:
         return None
-    flags = {
+    reversed_term = _reversed(outside[0], _flag_columns(certified))
+    return None if reversed_term is None else [*underneath, reversed_term]
+
+
+def _flag_columns(terms: Sequence[exp.Expr]) -> set[str]:
+    """The columns the terms compare with 0 or 1, taken as holding only those two values."""
+    return {
         column.name.lower()
-        for term in certified
+        for term in terms
         if isinstance(term, exp.EQ)
         and isinstance(column := term.this, exp.Column)
         and (_is_number(term.expression, 0) or _is_number(term.expression, 1))
     }
-    reversed_term = _reversed(outside[0], flags)
-    return None if reversed_term is None else [*underneath, reversed_term]
 
 
 def _reversed(term: exp.Expr, flags: set[str]) -> exp.Expr | None:
@@ -482,23 +522,30 @@ def _reversed(term: exp.Expr, flags: set[str]) -> exp.Expr | None:
     return None
 
 
-def _measure_parts(
-    measure: Measure, rate: _Rate, found_top: Sequence[exp.Expr], reader: _Reader
-) -> list[Assumption]:
-    """The two sides of the rate compared with the measure's; `found_top` is the top's terms, or
-    the rate's top turned around when it counts what the measure leaves out."""
+def _measure_parts(pick: _Pick, rate: _Rate, reader: _Reader) -> list[Assumption]:
+    """The two sides of the rate, with the filters folded into it, compared with the measure's;
+    the top is compared as the pick's terms: the rate turned around when it counts what the
+    measure leaves out."""
+    measure = pick.measure
+    if measure is None:
+        raise ValueError("a rate compared with no measure has no measure parts")
     calculation = measure.calculation
     certified_top = _terms(exp.condition(calculation.top, dialect=DIALECT))
-    top = reader.assumption("rate: on top", rate.top)
-    top = _against_certified(top, found_top, certified_top, measure, "on top")
+    top = reader.assumption(
+        "rate: on top", exp.and_(rate.top, *pick.folded) if pick.folded else rate.top
+    )
+    top = _against_certified(top, pick.top, certified_top, measure, "on top")
     parts = [top]
-    if rate.bottom is not None or calculation.bottom is not None:
+    found = [*(_terms(rate.bottom) if rate.bottom is not None else []), *pick.folded]
+    if found or calculation.bottom is not None:
         certified_bottom = (
             _terms(exp.condition(calculation.bottom, dialect=DIALECT)) if calculation.bottom else []
         )
-        written = rate.bottom if rate.bottom is not None else exp.Star()
+        if pick.folded:
+            written = exp.and_(*found)
+        else:
+            written = rate.bottom if rate.bottom is not None else exp.Star()
         bottom = reader.assumption("rate: underneath", written)
-        found = _terms(rate.bottom) if rate.bottom is not None else []
         parts.append(_against_certified(bottom, found, certified_bottom, measure, "underneath"))
     return parts
 

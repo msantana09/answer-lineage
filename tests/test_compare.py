@@ -138,14 +138,13 @@ def test_leaving_cancelled_flights_out_from_underneath_is_flagged() -> None:
     comparison = compared(sql)
 
     assert tags(comparison) == [
-        ("rate: on top", "agent's choice"),
+        ("rate: on top", "certified"),
+        ("rate: underneath", "agent's choice"),
         ("period", "you said"),
-        ("filter", "agent's choice"),
-        ("filter", "agent's choice"),
     ]
-    assert comparison.assumptions[2].flags == (
-        "Narrows the flights counted underneath: On-time rate is certified over every row of "
-        "flights in the period.",
+    assert comparison.assumptions[1].flags == (
+        "Adds Cancelled = 0, which On-time rate does not count underneath.",
+        "Adds Diverted = 0, which On-time rate does not count underneath.",
     )
 
 
@@ -301,6 +300,65 @@ def test_every_rate_in_the_select_list_is_compared_with_the_named_measure() -> N
         "Adds Cancelled = 0, which On-time rate does not count underneath.",
         "Adds Diverted = 0, which On-time rate does not count underneath.",
     )
+
+
+@pytest.mark.parametrize(
+    "late",
+    ["ROUND(100.0 * SUM(ArrDel15) / COUNT(*), 1)", "AVG(ArrDel15)"],
+)
+def test_a_late_share_counting_the_flag_over_the_completed_flights_is_the_reversed_measure(
+    late: str,
+) -> None:
+    # Run 20261214T184240Z-ui.458abbfaeab2: the late share written as a sum of the 0/1 column,
+    # with cancelled and diverted flights left out in WHERE, was not read as a rate at all.
+    sql = (
+        "SELECT MIN(FlightDate) AS first_date, MAX(FlightDate) AS last_date,"
+        " COUNT(*) AS flights_flown, SUM(ArrDel15) AS late_flights,"
+        f" {late} AS pct_late"
+        " FROM flights"
+        " WHERE Origin = 'DEN' AND CRSDepTime >= 1700 AND CRSDepTime <= 2359"
+        " AND Cancelled = 0 AND Diverted = 0"
+    )
+
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    assert [(r.column, r.measure, r.reversed) for r in comparison.rates] == [
+        ("pct_late", "On-time rate", True)
+    ]
+    parts = {a.part: a for a in comparison.assumptions if a.rate == 0}
+    assert (parts["rate: on top"].sql, parts["rate: on top"].tag) == (
+        "ArrDel15 = 1 AND Cancelled = 0 AND Diverted = 0",
+        "certified",
+    )
+    assert parts["rate: underneath"].sql == "Cancelled = 0 AND Diverted = 0"
+    assert parts["rate: underneath"].flags == (
+        "Adds Cancelled = 0, which On-time rate does not count underneath.",
+        "Adds Diverted = 0, which On-time rate does not count underneath.",
+    )
+    filters = [a.sql for a in comparison.assumptions if a.part == "filter"]
+    assert filters == ["Origin = 'DEN'", "CRSDepTime >= 1700", "CRSDepTime <= 2359"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "bottom"),
+    [
+        # Over every flight, the flag's share is not the On-time rate turned around: that counts
+        # cancelled and diverted flights as not on time too.
+        ("SELECT SUM(ArrDel15) / COUNT(*) AS late FROM flights WHERE Origin = 'DEN'", None),
+        (
+            "SELECT SUM(ArrDel15) / COUNT(ArrDel15) AS late FROM flights WHERE Origin = 'DEN'",
+            "NOT ArrDel15 IS NULL",
+        ),
+    ],
+)
+def test_a_flag_share_that_is_no_certified_measure_is_read_and_compared_with_none(
+    sql: str, bottom: str | None
+) -> None:
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    assert [(r.column, r.measure) for r in comparison.rates] == [("late", None)]
+    parts = {a.part: a.sql for a in comparison.assumptions if a.rate == 0}
+    assert parts.get("rate: underneath") == bottom
 
 
 def test_a_rate_besides_the_named_measure_that_counts_no_certified_one_is_not_compared() -> None:
