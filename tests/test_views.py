@@ -142,6 +142,39 @@ def test_dates_from_the_question_are_credited_to_it_and_the_agent_s_choices_are_
     assert f"“{question}”" in year and question not in origin
 
 
+def test_an_answer_that_reverses_a_certified_measure_says_so() -> None:
+    late = "Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 1"
+    line = answer(
+        measure=None,
+        based_on=[],
+        comparison={
+            "measure": "On-time rate",
+            "reversed": True,
+            "assumptions": [
+                {
+                    "part": "rate: on top",
+                    "sql": late,
+                    "columns": ["ArrDel15", "Cancelled", "Diverted"],
+                    "tag": "certified",
+                    "question_id": None,
+                    "flags": [],
+                    "notes": [],
+                }
+            ],
+            "flags": [],
+        },
+    )
+
+    asker = asker_view([line], GLOSSARY)
+    reviewer = reviewer_view([line], GLOSSARY)
+
+    assert "Certified: On-time rate, reversed</button>" in asker
+    assert "<b>On-time rate, reversed:</b> this answer counts the flights it does not." in asker
+    assert "Measure: On-time rate, certified, reversed" in reviewer
+    on_top = next(row for row in reviewer.split("<tr>") if escape(late) in row)
+    assert "Counted as not meeting the measure" in on_top
+
+
 def test_the_header_counts_flags_and_numbers_not_in_the_result_apart() -> None:
     page = reviewer_view([ask(), answer()], GLOSSARY)
 

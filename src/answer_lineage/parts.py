@@ -279,7 +279,7 @@ def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
     if measure is None:
         tags = ["No certified measure"]
     elif _certified(comparison):
-        tags = [f"Certified: {measure}"]
+        tags = [f"Certified: {_measure_label(comparison)}"]
     else:
         tags = [f"{measure}, not confirmed as certified"]
     cited = _cited(comparison)
@@ -312,7 +312,12 @@ def rests_html(answer: Line, lines: Sequence[Line], glossary: Glossary, agent: s
         certified = "None used"
     else:
         definition = escape(next(m.definition for m in glossary.measures if m.name == measure))
-        if _certified(comparison):
+        if comparison.get("reversed"):
+            certified = (
+                f"<b>{escape(measure)}, reversed:</b> this answer counts the flights it does not. "
+                f"{definition}"
+            )
+        elif _certified(comparison):
             certified = f"<b>{escape(measure)}.</b> {definition}"
         else:
             certified = (
@@ -550,7 +555,8 @@ def _step(
         if comparison["assumptions"]:
             conditions = "".join(
                 f"<tr><td><code>{escape(a['sql'])}</code></td>"
-                f"<td>{escape(_source(a['tag'], comparison['measure'], agent, voice))}</td></tr>"
+                f"<td>{escape(_source(a['tag'], _measure_label(comparison), agent, voice))}</td>"
+                "</tr>"
                 for a in comparison["assumptions"]
             )
             detail += (
@@ -572,6 +578,14 @@ def _source(tag: str, measure: str | None, agent: str, voice: Voice) -> str:
         "you said, not confirmed": f"{said}, not confirmed",
         "agent's choice": f"{agent}'s choice",
     }[tag]
+
+
+def _measure_label(comparison: Mapping[str, Any]) -> str | None:
+    """The measure's name, with ", reversed" when the answer counts what it leaves out."""
+    measure = comparison["measure"]
+    if measure is None or not comparison.get("reversed"):
+        return measure
+    return f"{measure}, reversed"
 
 
 def _asks(lines: Sequence[Line]) -> list[Line]:

@@ -26,7 +26,8 @@ person asking said, and which the agent chose on its own.
 - **The comparison** reads the final query's assumptions from the parsed query, never from its
   text and never by a model, and tags each one certified, "you said" (confirmed against the
   asker's reply, or a date the question names) or the agent's choice. A difference from the
-  certified calculation is flagged.
+  certified calculation is flagged. A rate the agent names no measure for is compared with the
+  certified measure it counts, or counts the reverse of (a late share against the on-time rate).
 - **The number check** flags every number in the agent's written answer that is not in the final
   query's result. One taken from the certified measure's definition or the final query (the 15 of
   "less than 15 minutes") is noted instead.

@@ -25,6 +25,12 @@ what the rate is taken over (the query's filters, and a counted denominator) wit
 bottom. A difference is flagged, except one the asker's reply backs, which the receipt marks as
 following the asker. A query whose rate code cannot read is flagged for the reviewer to check by
 hand.
+
+When the agent names no measure, the rate is compared with the certified measure whose condition
+counted on top it is, term for term, as written or turned around: a late share (`Cancelled = 0
+AND Diverted = 0 AND ArrDel15 = 1` over `Cancelled = 0 AND Diverted = 0`) is the On-time rate
+reversed, the rows underneath it does not count on top. Turning a term around takes a column the
+certified calculation compares with 0 or 1 as holding only those two values.
 """
 
 import calendar
@@ -89,7 +95,11 @@ class Comparison(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     measure: str | None
-    """The certified measure the agent named; None when it named none."""
+    """The certified measure the agent named, or when it named none, the one its rate counts;
+    None when there is none."""
+    reversed: bool = False
+    """Whether the rate counts the rows the measure leaves out (a late share for the On-time
+    rate)."""
     assumptions: tuple[Assumption, ...]
     flags: tuple[str, ...]
     """Flags about the query as a whole: a rate that code cannot read, a measure named but not
@@ -130,6 +140,12 @@ def compare(
     assumptions: list[Assumption] = []
 
     rate = _find_rate(tree)
+    top = _terms(rate.top) if rate else []
+    turned = False
+    if measure is None and rate is not None:
+        matched = _matched(glossary.measures, rate)
+        if matched is not None:
+            measure, top, turned = matched
     selects = _reading_chain(rate.select if rate else _outer_select(tree))
     conditions = [term for select in selects for term in _where_terms(select)]
     period_columns = (
@@ -149,7 +165,7 @@ def compare(
             "select list; check by hand that it computes the stored calculation."
         )
     else:
-        assumptions += _measure_parts(measure, rate, reader)
+        assumptions += _measure_parts(measure, rate, top, reader)
         tables = {table.name.lower() for select in selects for table in _tables(select)}
         if _bare(measure.calculation.table) not in tables:
             flags.append(
@@ -207,6 +223,7 @@ def compare(
     flags += reader.unused_citations()
     return Comparison(
         measure=measure.name if measure else None,
+        reversed=turned,
         assumptions=tuple(assumptions),
         flags=tuple(flags),
     )
@@ -306,11 +323,78 @@ def _is_number(expression: exp.Expr | None, value: int) -> bool:
     )
 
 
-def _measure_parts(measure: Measure, rate: _Rate, reader: _Reader) -> list[Assumption]:
+def _matched(
+    measures: Sequence[Measure], rate: _Rate
+) -> tuple[Measure, list[exp.Expr], bool] | None:
+    """The certified measure a rate counts when the agent names none, the rate's top terms to
+    compare with it, and whether they are the rate turned around: a measure whose top is the
+    rate's, term for term, first; then one whose top is the rate's turned around."""
+    found = _terms(rate.top)
+    certified = [(m, _terms(exp.condition(m.calculation.top, dialect=DIALECT))) for m in measures]
+    for measure, top in certified:
+        if _same_terms(found, top):
+            return measure, found, False
+    for measure, top in certified:
+        turned = _turned_around(rate, top)
+        if turned is not None and _same_terms(turned, top):
+            return measure, turned, True
+    return None
+
+
+def _same_terms(found: Sequence[exp.Expr], certified: Sequence[exp.Expr]) -> bool:
+    return {_key(term) for term in found} == {_key(term) for term in certified}
+
+
+def _turned_around(rate: _Rate, certified: Sequence[exp.Expr]) -> list[exp.Expr] | None:
+    """The top of the rate that counts the rows underneath that this one does not: the terms
+    underneath, and the one top term outside them reversed. None when more than one top term
+    lies outside, or that term cannot be reversed: a comparison of a column with 0 or 1 reverses
+    only when the certified terms compare that column with 0 or 1."""
+    underneath = _terms(rate.bottom) if rate.bottom is not None else []
+    below = {_key(term) for term in underneath}
+    outside = [term for term in _terms(rate.top) if _key(term) not in below]
+    if len(outside) != 1:
+        return None
+    flags = {
+        column.name.lower()
+        for term in certified
+        if isinstance(term, exp.EQ)
+        and isinstance(column := term.this, exp.Column)
+        and (_is_number(term.expression, 0) or _is_number(term.expression, 1))
+    }
+    reversed_term = _reversed(outside[0], flags)
+    return None if reversed_term is None else [*underneath, reversed_term]
+
+
+def _reversed(term: exp.Expr, flags: set[str]) -> exp.Expr | None:
+    """A term's opposite: `NOT c` is `c`, `c <> v` is `c = v`, and `f = 1` is `f = 0` (and back)
+    for a 0/1 column `f`; None for any other term."""
+    if isinstance(term, exp.Paren):
+        return _reversed(term.this, flags)
+    if isinstance(term, exp.Not):
+        return term.this.unnest()
+    if isinstance(term, exp.NEQ):
+        return exp.EQ(this=term.this.copy(), expression=term.expression.copy())
+    if isinstance(term, exp.EQ):
+        column, value = term.this, term.expression
+        if isinstance(value, exp.Column) and isinstance(column, exp.Literal):
+            column, value = value, column
+        if isinstance(column, exp.Column) and column.name.lower() in flags:
+            for one, other in ((0, 1), (1, 0)):
+                if _is_number(value, one):
+                    return exp.EQ(this=column.copy(), expression=exp.Literal.number(other))
+    return None
+
+
+def _measure_parts(
+    measure: Measure, rate: _Rate, found_top: Sequence[exp.Expr], reader: _Reader
+) -> list[Assumption]:
+    """The two sides of the rate compared with the measure's; `found_top` is the top's terms, or
+    the rate's top turned around when it counts what the measure leaves out."""
     calculation = measure.calculation
     certified_top = _terms(exp.condition(calculation.top, dialect=DIALECT))
     top = reader.assumption("rate: on top", rate.top)
-    top = _against_certified(top, _terms(rate.top), certified_top, measure, "on top")
+    top = _against_certified(top, found_top, certified_top, measure, "on top")
     parts = [top]
     if rate.bottom is not None or calculation.bottom is not None:
         certified_bottom = (

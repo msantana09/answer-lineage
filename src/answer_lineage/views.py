@@ -256,7 +256,8 @@ def _asked_defined_executed(
     name = comparison["measure"]
     measure = None if name is None else next(m for m in glossary.measures if m.name == name)
     certified = any(a["tag"] == "certified" for a in comparison["assumptions"])
-    parts = [_measure_line(measure, certified, agent)]
+    turned = bool(comparison.get("reversed"))
+    parts = [_measure_line(measure, certified, turned, agent)]
     parts += [_flag(flag, asks) for flag in comparison["flags"]]
     if not comparison["assumptions"]:
         parts.append('<p class="empty">No conditions were found in the final query.</p>')
@@ -276,8 +277,11 @@ def _asked_defined_executed(
             executed += f'<p class="note">{escape(", ".join(terms))}</p>'
         executed += "".join(_flag(flag, asks) for flag in a["flags"])
         executed += "".join(f'<p class="note">{escape(note)}</p>' for note in a["notes"])
+        part = _PART_WORDS[a["part"]]
+        if turned and a["part"] == "rate: on top":
+            part = "Counted as not meeting the measure"
         rows.append(
-            f"<tr><td>{_PART_WORDS[a['part']]}</td><td>{cited}</td>"
+            f"<tr><td>{part}</td><td>{cited}</td>"
             f"<td>{_defined(a['part'], measure)}</td><td>{executed}</td>"
             f"<td>{_source(a['tag'], agent)}</td></tr>"
         )
@@ -288,16 +292,18 @@ def _asked_defined_executed(
     return _card("Asked, defined, executed", "".join(parts))
 
 
-def _measure_line(measure: Measure | None, certified: bool, agent: str) -> str:
-    """The measure named, whether code confirmed it as certified, and its stored calculation."""
+def _measure_line(measure: Measure | None, certified: bool, turned: bool, agent: str) -> str:
+    """The measure named or found, whether code confirmed it as certified, whether the answer
+    counts what it leaves out, and its stored calculation."""
     if measure is None:
         return "<p><b>Measure: none certified</b></p>"
     name = escape(measure.name)
-    head = (
-        f"Measure: {name}, certified"
-        if certified
-        else f"Measure: {name}, named by {escape(agent)}, not confirmed by code"
-    )
+    if turned:
+        head = f"Measure: {name}, certified, reversed: this answer counts the flights it does not"
+    elif certified:
+        head = f"Measure: {name}, certified"
+    else:
+        head = f"Measure: {name}, named by {escape(agent)}, not confirmed by code"
     calculation = measure.calculation
     stored = (
         f"On top: <code>{escape(calculation.top)}</code> · underneath: "

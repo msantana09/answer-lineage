@@ -228,6 +228,49 @@ def test_a_clock_time_in_the_reply_confirms_the_time_the_query_compares_with(
     assert all(tag == "you said" for tag in times) is confirmed
 
 
+COMPLETED = "Cancelled = 0 AND Diverted = 0"
+LATE_SHARE = (
+    f"ROUND(100.0 * SUM(CASE WHEN {COMPLETED} AND ArrDel15 = 1 THEN 1 ELSE 0 END) "
+    f"/ SUM(CASE WHEN {COMPLETED} THEN 1 ELSE 0 END), 1)"
+)
+
+
+@pytest.mark.parametrize(
+    ("rate", "measure", "reversed_", "underneath"),
+    [
+        # The late share among completed flights is the On-time rate turned around; it leaves
+        # out the cancelled and diverted flights the certified rate counts underneath.
+        (
+            LATE_SHARE,
+            "On-time rate",
+            True,
+            (
+                "Adds Cancelled = 0, which On-time rate does not count underneath.",
+                "Adds Diverted = 0, which On-time rate does not count underneath.",
+            ),
+        ),
+        ("AVG(CASE WHEN Cancelled = 0 THEN 1 ELSE 0 END)", "Cancellation rate", True, None),
+        ("COUNT_IF(NOT Cancelled = 1) / COUNT(*)", "Cancellation rate", True, None),
+        (ON_TIME, "On-time rate", False, None),
+        # Neither the rate nor its reverse counts what a certified measure counts.
+        ("AVG(CASE WHEN Diverted = 1 THEN 1 ELSE 0 END)", None, False, None),
+        ("AVG(CASE WHEN ArrDel15 = 1 THEN 1 ELSE 0 END)", None, False, None),
+    ],
+)
+def test_a_rate_the_agent_names_no_measure_for_is_compared_with_the_one_it_counts(
+    rate: str, measure: str | None, reversed_: bool, underneath: tuple[str, ...] | None
+) -> None:
+    sql = f"SELECT {rate} AS share FROM flights WHERE {IN_SUMMER}"
+
+    comparison = compared(sql, measure=None)
+
+    assert (comparison.measure, comparison.reversed) == (measure, reversed_)
+    parts = {a.part: a for a in comparison.assumptions}
+    assert parts["rate: on top"].tag == ("certified" if measure else "agent's choice")
+    if underneath is not None:
+        assert parts["rate: underneath"].flags == underneath
+
+
 def test_a_named_measure_code_cannot_read_is_flagged_for_a_check_by_hand() -> None:
     sql = f"SELECT COUNT(*) FROM flights WHERE {IN_SUMMER}"
 
