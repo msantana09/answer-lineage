@@ -12,8 +12,9 @@ another site open in the same browser can do neither. The pages reach only the r
   question still going and swaps in its new status, adding or removing its waiting card, and
   reads `GET /api/warehouse` to show a line about the warehouse while it is not running, every 5
   seconds until it runs.
-- `GET /glossary`: the certified measures and the glossary's terms by group, each with its
-  meaning, and the columns and sources behind it a click away; then the data's columns.
+- `GET /glossary`: the certified measures with their calculations, then the glossary's terms by
+  group, each with its meaning, columns and sources; then the data's columns, each with the terms
+  that name it. Its script hides what the find box and the group buttons leave out.
 - `POST /runs`: holds a question for the runner and opens its page; an empty question gets the
   home page back with an error and status 400.
 - `GET /runs/{run id}`: the question as a conversation: the question, each step the agent took,
@@ -65,6 +66,7 @@ from answer_lineage.parts import (
     Line,
     answer_text_html,
     check_line,
+    glossary_terms,
     numbers_html,
     rests_html,
     status_html,
@@ -142,6 +144,34 @@ _SCRIPT = """
       if (!w.running) setTimeout(readWarehouse, 5000);
     }, () => setTimeout(readWarehouse, 5000));
   if (warehouse) readWarehouse();
+
+  // Glossary: the find box and the group buttons hide what they leave out.
+  const find = document.getElementById('gfind');
+  if (find) {
+    let shown = '';
+    const sections = document.querySelectorAll('.gloss section');
+    const filter = () => {
+      const words = find.value.trim().toLowerCase();
+      let any = false;
+      sections.forEach((section) => {
+        let hits = !words && 'whole' in section.dataset;
+        section.querySelectorAll('[data-find]').forEach((entry) => {
+          entry.hidden = !!words && !entry.dataset.find.includes(words);
+          hits = hits || !entry.hidden;
+        });
+        section.hidden = !hits || (shown !== '' && section.dataset.group !== shown);
+        any = any || !section.hidden;
+      });
+      document.getElementById('gnone').hidden = any;
+    };
+    find.addEventListener('input', filter);
+    const buttons = document.querySelectorAll('[data-show]');
+    buttons.forEach((button) => button.addEventListener('click', () => {
+      shown = button.dataset.show;
+      buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === button)));
+      filter();
+    }));
+  }
 
   const cards = document.getElementById('waiting');
   const card = (row, agent) => {
@@ -873,72 +903,93 @@ class Ui:
         return JSONResponse({"running": state.name == "RUNNING", "text": describe(state)})
 
     async def glossary(self, request: Request) -> Response:
-        """The glossary: the certified measures, then each group of terms, every entry with its
-        meaning, and the columns and sources behind it a click away; then the data's columns."""
+        """The glossary as one list: a find box and a button per group over the certified
+        measures, each with its calculation and sources, then each group of terms, every term
+        with its meaning, columns and sources; then the data's columns, each with the terms that
+        name it. The page's script hides what the find box and the group buttons leave out."""
         glossary = self.gate.glossary
         sources = glossary.sources
 
-        def behind(columns: Sequence[str], keys: Sequence[str], extra: str = "") -> str:
-            named = "".join(f"<code>{escape(column)}</code>" for column in columns)
-            cited = "".join(
-                "<li>"
-                + (
-                    f'<a href="{escape(sources[key].url or "")}" rel="noreferrer">'
-                    f"{escape(sources[key].title)}</a>"
-                    if sources[key].url
-                    else escape(sources[key].title)
-                )
-                + "</li>"
+        def cited(keys: Sequence[str]) -> str:
+            return "; ".join(
+                f'<a href="{escape(sources[key].url or "")}" rel="noreferrer">'
+                f"{escape(sources[key].title)}</a>"
+                if sources[key].url
+                else escape(sources[key].title)
                 for key in keys
             )
-            return (
-                "<details><summary>Columns and sources</summary>"
-                f'<div class="dk">Columns</div><div class="cols">{named}</div>{extra}'
-                f'<div class="dk">Sources</div><ul class="srcs">{cited}</ul></details>'
-            )
+
+        def codes(names: Sequence[str]) -> str:
+            return "".join(f"<code>{escape(name)}</code>" for name in names)
+
+        def findable(*texts: str) -> str:
+            return escape(" ".join(texts).lower())
 
         measures = "".join(
-            f'<div class="ge"><div class="gn">{escape(m.name)}'
-            '<span class="cert">Certified</span></div>'
-            f"<p>{escape(m.definition)}</p>"
-            + behind(
-                m.calculation.columns(),
-                m.sources,
-                '<div class="dk">Counted on top</div>'
-                f"<code>{escape(m.calculation.top)}</code>"
-                '<div class="dk">Counted underneath</div>'
-                f"<code>{escape(m.calculation.bottom or 'every flight')}</code>",
+            f'<div class="gm" '
+            f'data-find="{findable(m.name, m.definition, *m.calculation.columns())}">'
+            f'<div class="gn">{escape(m.name)}<span class="cert">Certified</span></div>'
+            f"<p>{escape(m.definition)}</p><dl>"
+            f"<dt>Counted on top</dt><dd><code>{escape(m.calculation.top)}</code></dd>"
+            "<dt>Counted underneath</dt><dd>"
+            + (
+                f"<code>{escape(m.calculation.bottom)}</code>"
+                if m.calculation.bottom
+                else "every flight"
             )
-            + "</div>"
+            + f"</dd><dt>Period</dt><dd><code>{escape(m.calculation.period)}</code>"
+            + (
+                f" or {', '.join(f'<code>{escape(p)}</code>' for p in m.calculation.period_parts)}"
+                if m.calculation.period_parts
+                else ""
+            )
+            + f"</dd><dt>Sources</dt><dd>{cited(m.sources)}</dd></dl></div>"
             for m in glossary.measures
         )
         groups: dict[str, list[str]] = {}
         for term in glossary.terms:
             groups.setdefault(term.group, []).append(
-                f'<div class="ge"><div class="gn">{escape(term.name)}</div>'
-                f"<p>{escape(term.definition)}</p>{behind(term.columns, term.sources)}</div>"
+                f'<div class="gt" '
+                f'data-find="{findable(term.name, term.definition, *term.columns)}">'
+                f'<div class="gn">{escape(term.name)}</div><div><p>{escape(term.definition)}</p>'
+                f'<div class="gx">{codes(term.columns)}<span>Source: {cited(term.sources)}</span>'
+                "</div></div></div>"
             )
         terms = "".join(
-            f'<h2>{escape(group)}</h2><div class="gl">{"".join(entries)}</div>'
+            f'<section data-group="{escape(group)}"><h2>{escape(group)}</h2>'
+            f'<div class="gl">{"".join(entries)}</div></section>'
             for group, entries in groups.items()
         )
-        schema = self.gate.schema
         tables = "".join(
             f"<details><summary>The {escape(table)} table: {len(columns)} columns</summary>"
-            '<table class="data"><thead><tr><th>Column</th><th>Type</th></tr></thead><tbody>'
+            '<table class="data"><thead><tr><th>Column</th><th>Type</th><th>Glossary term</th>'
+            "</tr></thead><tbody>"
             + "".join(
-                f"<tr><td><code>{escape(column)}</code></td><td>{escape(kind)}</td></tr>"
+                f"<tr><td><code>{escape(column)}</code></td><td>{escape(kind)}</td>"
+                f"<td>{escape(', '.join(glossary_terms([f'{table}.{column}'], glossary)))}</td>"
+                "</tr>"
                 for column, kind in columns.items()
             )
             + "</tbody></table></details>"
-            for table, columns in schema.tables.items()
+            for table, columns in self.gate.schema.tables.items()
+        )
+        buttons = "".join(
+            f'<button type="button" data-show="{escape(group)}" aria-pressed="false">'
+            f"{escape(group)}</button>"
+            for group in ("Measures", *groups)
         )
         main = (
             '<main class="home gloss"><div><h1>Glossary</h1>'
             '<p class="lede">The terms the data defines. Use them in a question and the agent '
             "reads them as written here.</p>"
-            f'<h2>Certified measures</h2><div class="gl">{measures}</div>{terms}'
-            f'<h2>The data</h2><div class="gl tables">{tables}</div></div></main>'
+            '<div class="gbar"><input type="search" id="gfind" autocomplete="off" '
+            'placeholder="Find a term, meaning or column" aria-label="Find a term, meaning or '
+            'column"><div class="seg" role="group" aria-label="Show">'
+            '<button type="button" data-show="" aria-pressed="true">All</button>'
+            f"{buttons}</div></div>"
+            f'<section data-group="Measures"><div class="gms">{measures}</div></section>{terms}'
+            f'<section data-group="" data-whole><h2>The data</h2><div class="gl tables">{tables}'
+            '</div></section><p class="gnone" id="gnone" hidden>No term matches.</p></div></main>'
         )
         return _page("Glossary", _BACK, main)
 

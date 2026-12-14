@@ -1366,14 +1366,18 @@ async def test_the_glossary_page_lists_every_term_and_measure_with_what_lies_beh
     words = plain(page.text)
     assert page.status_code == 200
     assert '<a class="toplink" href="/glossary">Glossary</a>' in home
+    assert 'id="gfind"' in page.text
+    for group in ("Measures", *dict.fromkeys(term.group for term in GLOSSARY.terms)):
+        assert f'data-show="{escape(group)}"' in page.text
     for measure in GLOSSARY.measures:
-        assert f"{measure.name} Certified {measure.definition}" in words
+        assert f"{measure.name} Certified {measure.definition} Counted on top" in words
+        assert f"<code>{escape(measure.calculation.top)}</code>" in page.text
     for term in GLOSSARY.terms:
-        assert f"{term.name} {term.definition} Columns and sources" in words
-        for column in term.columns:
-            assert f"<code>{escape(column)}</code>" in page.text
+        columns = " ".join(term.columns)
+        assert f"{term.name} {term.definition} {columns} Source:" in words
     for source in GLOSSARY.sources.values():
         if source.url is not None:
             assert f'href="{escape(source.url)}"' in page.text
     columns = SCHEMA.tables["flights"]
     assert f"The flights table: {len(columns)} columns" in words
+    assert "<td><code>ArrTime</code></td><td>STRING</td><td>Actual arrival time</td>" in page.text
