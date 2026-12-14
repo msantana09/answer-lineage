@@ -95,7 +95,7 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
 .gloss>div{max-width:1000px}
 .gloss .lede{font-size:15px;color:var(--ink2);margin:0}
 .gloss [hidden]{display:none}
-.gbar{position:sticky;top:0;z-index:1;background:var(--app);padding:16px 0 12px;display:flex;
+.gbar{position:sticky;top:-40px;z-index:1;background:var(--app);padding:16px 0 12px;display:flex;
   flex-wrap:wrap;gap:10px;align-items:center;border-bottom:1px solid var(--line)}
 .gbar input{flex:1 1 260px;font:15px var(--sans);padding:9px 12px;border:1px solid var(--line-strong);
   border-radius:8px;background:var(--surface);color:var(--ink)}
@@ -280,6 +280,7 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
   .askrow{flex-wrap:wrap}
   .data{display:block;overflow-x:auto}
   .gt{grid-template-columns:minmax(0,1fr)}
+  .gbar{top:-24px}
 }
 @media (prefers-reduced-motion:reduce){
   .dots i{animation:none}
