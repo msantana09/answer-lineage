@@ -5,7 +5,8 @@
 #
 # Widgets: catalog, schema, volume (the zips sit in /Volumes/<catalog>/<schema>/<volume>/zips/ and
 # the lookup files in lookups/) and months (comma-separated like 2025_1,2026_9 to run only those
-# months, for a trial run; empty runs all of them).
+# months, for a trial run; empty runs all of them). A trial run replaces the flights table and
+# out/ with only those months: load all of them before serving the gate.
 # Outputs in the volume: files/ (the extracted CSVs), out/flights.json (the table list and column
 # types), out/ledger.jsonl (the measured profile) and out/report.txt (the load checks).
 #

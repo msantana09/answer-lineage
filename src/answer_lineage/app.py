@@ -1,9 +1,10 @@
 """The browser pages the gate serves to the asker, and the routes the runner takes questions from.
 
-The pages and the calls their script makes take no key: the gate is published on 127.0.0.1 only,
-and an agent has no tool that sends a request to it other than its MCP connection. A request that
-changes something (asking, replying) is refused unless its Origin is the gate's own, so a page of
-another site open in the same browser can do neither. The pages reach only the runs asked here.
+The pages and the calls their script makes take no key: the gate listens on 127.0.0.1 only
+(`ANSWER_LINEAGE_GATE_BIND`), and an agent has no tool that sends a request to it other than its
+MCP connection. A request that changes something (asking, replying) is refused unless its Origin
+is the gate's own, so a page of another site open in the same browser can do neither. The pages
+reach only the runs asked here.
 
 - `GET /`: the question box with the data's coverage, a card for each question whose agent waits
   for a reply, and every question asked here, newest first, with its status and when it was

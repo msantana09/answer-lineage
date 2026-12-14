@@ -98,6 +98,7 @@ def settings(receipts_dir: Path) -> Settings:
         schema="flights",
         gate_host="127.0.0.1",
         gate_port=0,
+        gate_bind="127.0.0.1",
         tokens={"claude": CLAUDE, "codex": CODEX},
         asker_token=ASKER,
         receipts_dir=receipts_dir,
@@ -670,6 +671,7 @@ REQUIRED = [
     "ANSWER_LINEAGE_SCHEMA",
     "ANSWER_LINEAGE_GATE_HOST",
     "ANSWER_LINEAGE_GATE_PORT",
+    "ANSWER_LINEAGE_GATE_BIND",
     "ANSWER_LINEAGE_CLAUDE_TOKEN",
     "ANSWER_LINEAGE_CODEX_TOKEN",
     "ANSWER_LINEAGE_ASKER_TOKEN",
@@ -690,6 +692,7 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "ANSWER_LINEAGE_SCHEMA": "flights",
         "ANSWER_LINEAGE_GATE_HOST": "gate",
         "ANSWER_LINEAGE_GATE_PORT": "8790",
+        "ANSWER_LINEAGE_GATE_BIND": "127.0.0.1",
         "ANSWER_LINEAGE_CLAUDE_TOKEN": CLAUDE,
         "ANSWER_LINEAGE_CODEX_TOKEN": CODEX,
         "ANSWER_LINEAGE_ASKER_TOKEN": ASKER,
@@ -702,6 +705,7 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures("environment")
 def test_the_settings_load_with_the_secret_read_from_its_file():
     loaded = load_settings()
+    assert loaded.gate_bind == "127.0.0.1"
     assert loaded.client_secret == "the-secret"
     assert loaded.tokens == {"claude": CLAUDE, "codex": CODEX}
     assert loaded.asker_token == ASKER

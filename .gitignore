@@ -10,17 +10,9 @@ __pycache__/
 .env.*
 !.env.template
 
-# Receipts hold the questions people asked; they stay out of the repository
-receipts/
-
-# A question run's events and stand-in log stay local. The files the report reads (run list,
-# failed runs, receipt copy, reference rows) are not ignored.
+# A question run's files stay local; only its report is not ignored.
 runs/*/*
 !runs/*/report.md
-!runs/*/runs.jsonl
-!runs/*/failed.jsonl
-!runs/*/receipts.jsonl
-!runs/*/references.jsonl
 
 # Codex's own home for gate-only runs: its sign-in and session files
 .codex-home

@@ -21,8 +21,7 @@ and runs its agent.
 
 Run as `python -m answer_lineage.gate` with `src` on the import path. It reads its settings from
 the environment (`.env.template` lists them), loads the flights schema, ledger and glossary from
-the repo, and serves on 0.0.0.0 at the configured port inside its container; a relay in front of
-the container publishes the port on 127.0.0.1 only.
+the repo, and serves at the configured address and port.
 """
 
 import hmac
@@ -108,6 +107,8 @@ class Settings:
     schema: str
     gate_host: str
     gate_port: int
+    gate_bind: str
+    """The address the gate listens on: 127.0.0.1 for this machine only."""
     tokens: Mapping[str, str]
     """Each agent's bearer token, by agent name."""
     asker_token: str
@@ -156,6 +157,7 @@ def load_settings() -> Settings:
         schema=_setting("ANSWER_LINEAGE_SCHEMA"),
         gate_host=_setting("ANSWER_LINEAGE_GATE_HOST"),
         gate_port=int(port),
+        gate_bind=_setting("ANSWER_LINEAGE_GATE_BIND"),
         tokens=tokens,
         asker_token=asker_token,
         receipts_dir=receipts_dir,
@@ -1061,7 +1063,7 @@ def main() -> None:
     gate = Gate(
         schema, ledger, glossary, DatabricksEngine(settings), warehouse, settings.receipts_dir
     )
-    uvicorn.run(gate_app(settings, gate), host="0.0.0.0", port=settings.gate_port)
+    uvicorn.run(gate_app(settings, gate), host=settings.gate_bind, port=settings.gate_port)
 
 
 if __name__ == "__main__":

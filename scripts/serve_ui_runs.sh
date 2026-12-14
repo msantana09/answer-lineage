@@ -11,8 +11,8 @@
 # Each run's events go to runs/ui/events/<run id>.jsonl, and for Codex the session file it
 # recorded to <run id>.session.jsonl. Stopping the runner (Ctrl-C) stops the runs it started and
 # reports each to the gate as stopped, which shows as failed unless its agent had already answered.
-# While the gate does not answer, the runner says so and keeps asking every 2 seconds, for new
-# questions and for a run's end alike.
+# It exits at the start unless the gate answers. Once running, while the gate does not answer,
+# the runner says so and keeps asking every 2 seconds, for new questions and for a run's end alike.
 #
 # Reads the asker's token, ANSWER_LINEAGE_ASKER_TOKEN, with the agent's token from .env.secrets
 # before any run starts; the asker's token reaches curl on its standard input. For Codex, checks
