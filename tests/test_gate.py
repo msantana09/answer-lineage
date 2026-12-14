@@ -35,6 +35,7 @@ from answer_lineage.glossary import load_glossary
 from answer_lineage.ledger import Facts, Ledger, Row, load_ledger, load_schema
 from answer_lineage.receipt import NOTHING_ON_RECORD, UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from answer_lineage.submissions import RESTARTED
+from answer_lineage.warehouse import Gatekeeper, State
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -103,10 +104,51 @@ def settings(receipts_dir: Path) -> Settings:
     )
 
 
+class FakeWarehouse:
+    """A warehouse in the state a test sets, counting the starts asked of it; `refusal`, when set,
+    is raised by a start, and `unreadable` by reading the state."""
+
+    def __init__(self, name: str = "RUNNING", health: str | None = None) -> None:
+        self.current = State(name, health)
+        self.starts = 0
+        self.refusal: Exception | None = None
+        self.unreadable: Exception | None = None
+
+    def state(self) -> State:
+        if self.unreadable is not None:
+            raise self.unreadable
+        return self.current
+
+    def start(self) -> None:
+        self.starts += 1
+        if self.refusal is not None:
+            raise self.refusal
+        self.current = State("STARTING")
+
+
+class Clock:
+    """A clock a test moves forward."""
+
+    def __init__(self) -> None:
+        self.at = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.at
+
+
 @asynccontextmanager
-async def serving(engine: RecordingEngine, receipts_dir: Path) -> AsyncIterator[str]:
-    """The gate's app served by uvicorn on loopback; yields its MCP URL."""
-    gate = Gate(SCHEMA, LEDGER, GLOSSARY, engine, receipts_dir)
+async def serving(
+    engine: RecordingEngine,
+    receipts_dir: Path,
+    warehouse: FakeWarehouse | None = None,
+    clock: Clock | None = None,
+) -> AsyncIterator[str]:
+    """The gate's app served by uvicorn on loopback, its warehouse running unless `warehouse` is
+    given and its gatekeeper on `clock` when one is; yields its MCP URL."""
+    warehouse = warehouse if warehouse is not None else FakeWarehouse()
+    gate = Gate(SCHEMA, LEDGER, GLOSSARY, engine, warehouse, receipts_dir)
+    if clock is not None:
+        gate.gatekeeper = Gatekeeper(warehouse, now=clock)
     app = gate_app(settings(receipts_dir), gate)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
     async with anyio.create_task_group() as tasks:
@@ -1212,3 +1254,126 @@ async def test_questions_survive_a_restart_and_a_run_it_cut_short_shows_failed(t
     assert still_queued == "queued" and late.status_code == 409
     assert claimed["run_id"] == waiting
     assert E1 in home and "How many?" in home
+
+
+@pytest.mark.anyio
+async def test_a_stopped_warehouse_is_started_once_and_the_question_runs_once_it_is_up(
+    tmp_path: Path,
+):
+    warehouse = FakeWarehouse("STOPPED")
+    async with (
+        serving(RecordingEngine(), tmp_path, warehouse) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        stopped = (await http.get("/api/warehouse")).json()
+        run_id = run_of(await http.post("/runs", data={"question": E1}))
+        held = [(await runner.post("/runner/claim", json={"agent": "claude"})).status_code]
+        held.append((await runner.post("/runner/claim", json={"agent": "claude"})).status_code)
+        starting = await state(http, run_id)
+        page = plain((await http.get(f"/runs/{run_id}")).text)
+        home = (await http.get("/")).text
+        warehouse.current = State("RUNNING")
+        running = (await http.get("/api/warehouse")).json()
+        claimed = (await runner.post("/runner/claim", json={"agent": "claude"})).json()
+        working = await state(http, run_id)
+
+    assert stopped == {
+        "running": False,
+        "text": "The data warehouse is stopped. Asking a question starts it.",
+    }
+    assert held == [204, 204] and warehouse.starts == 1
+    assert (starting["status"], starting["label"]) == ("starting", "Starting the warehouse")
+    assert "Starting the data warehouse. Your question starts once it's running" in page
+    assert '<span class="st starting">Starting the warehouse</span>' in home
+    assert running == {"running": True, "text": None}
+    assert claimed["run_id"] == run_id and working["status"] == "working"
+
+
+@pytest.mark.anyio
+async def test_questions_fail_in_plain_words_when_the_warehouse_cannot_take_them(
+    tmp_path: Path,
+):
+    refused, slow, unread = FakeWarehouse("STOPPED"), FakeWarehouse("STOPPED"), FakeWarehouse()
+    refused.refusal = RuntimeError("PERMISSION_DENIED: no access to start")
+    clock = Clock()
+    unread.unreadable = RuntimeError("the workspace did not answer")
+    for name in ("refused", "slow", "unread"):
+        (tmp_path / name).mkdir()
+    async with (
+        serving(RecordingEngine(), tmp_path / "refused", refused) as refused_url,
+        serving(RecordingEngine(), tmp_path / "slow", slow, clock) as slow_url,
+        serving(RecordingEngine(), tmp_path / "unread", unread) as unread_url,
+        browser(refused_url) as at_refused,
+        browser(slow_url) as at_slow,
+        browser(unread_url) as at_unread,
+        asker(refused_url) as refused_runner,
+        asker(slow_url) as slow_runner,
+        asker(unread_url) as unread_runner,
+    ):
+        refused_run = run_of(await at_refused.post("/runs", data={"question": E1}))
+        await refused_runner.post("/runner/claim", json={"agent": "claude"})
+        refused_state = await state(at_refused, refused_run)
+        refused_page = plain((await at_refused.get(f"/runs/{refused_run}")).text)
+
+        slow_run = run_of(await at_slow.post("/runs", data={"question": E1}))
+        await slow_runner.post("/runner/claim", json={"agent": "claude"})
+        clock.at += timedelta(minutes=4)
+        await slow_runner.post("/runner/claim", json={"agent": "claude"})
+        within, started_once = await state(at_slow, slow_run), slow.starts
+        clock.at += timedelta(minutes=1, seconds=1)
+        await slow_runner.post("/runner/claim", json={"agent": "claude"})
+        past = await state(at_slow, slow_run)
+        # The start the gate asked for never ran; the next question asks again.
+        slow.current = State("STOPPED")
+        next_run = run_of(await at_slow.post("/runs", data={"question": "How many?"}))
+        idle = await state(at_slow, next_run)
+        await slow_runner.post("/runner/claim", json={"agent": "claude"})
+        restarted = slow.starts
+
+        unread_run = run_of(await at_unread.post("/runs", data={"question": E1}))
+        unread_claim = await unread_runner.post("/runner/claim", json={"agent": "claude"})
+        unread_line = (await at_unread.get("/api/warehouse")).json()
+
+    assert refused_state["status"] == "failed"
+    assert refused_state["reason"] == (
+        "Databricks refused to start the data warehouse: PERMISSION_DENIED: no access to start"
+    )
+    assert "This question did not finish. Databricks refused to start" in refused_page
+    assert "Ask again" in refused_page
+    assert within["status"] == "starting" and started_once == 1
+    assert (past["status"], past["reason"]) == (
+        "failed",
+        "The data warehouse didn't start within 5 minutes.",
+    )
+    assert idle["status"] == "queued" and restarted == 2
+    # A state that cannot be read never holds a question back: its queries go to the warehouse.
+    assert unread_claim.json()["run_id"] == unread_run
+    assert unread_line == {
+        "running": False,
+        "text": "The app couldn't check the data warehouse: the workspace did not answer",
+    }
+
+
+@pytest.mark.anyio
+async def test_the_glossary_page_lists_every_term_and_measure_with_what_lies_behind_it(
+    tmp_path: Path,
+):
+    async with serving(RecordingEngine(), tmp_path) as url, browser(url) as http:
+        page = await http.get("/glossary")
+        home = (await http.get("/")).text
+
+    words = plain(page.text)
+    assert page.status_code == 200
+    assert '<a class="toplink" href="/glossary">Glossary</a>' in home
+    for measure in GLOSSARY.measures:
+        assert f"{measure.name} Certified {measure.definition}" in words
+    for term in GLOSSARY.terms:
+        assert f"{term.name} {term.definition} Columns and sources" in words
+        for column in term.columns:
+            assert f"<code>{escape(column)}</code>" in page.text
+    for source in GLOSSARY.sources.values():
+        if source.url is not None:
+            assert f'href="{escape(source.url)}"' in page.text
+    columns = SCHEMA.tables["flights"]
+    assert f"The flights table: {len(columns)} columns" in words

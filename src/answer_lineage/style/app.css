@@ -1,5 +1,5 @@
 /* The pages' one stylesheet, inlined after tokens.css. Sections: base, app shell, status, home,
-   conversation, details panel, steps, review, narrow screens. */
+   glossary, conversation, details panel, steps, review, narrow screens. */
 
 /* base */
 *{box-sizing:border-box;min-width:0}
@@ -34,7 +34,8 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
   border-bottom:1px solid var(--line);min-height:57px}
 .brand{font-weight:600;font-size:15px;padding:8px 4px;text-decoration:none}
 .back{color:var(--ink2);font-size:14px;padding:8px 4px;white-space:nowrap;text-decoration:none}
-.back:hover,.brand:hover{color:var(--ink)}
+.toplink{margin-left:auto;color:var(--ink2);font-size:14px;padding:8px 4px;text-decoration:none}
+.back:hover,.brand:hover,.toplink:hover{color:var(--ink)}
 .ttl{flex:1;font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dbtn{border:1px solid var(--line-strong);background:var(--surface);border-radius:8px;padding:7px 12px;
   font-size:14px;font-weight:500;min-height:38px;white-space:nowrap}
@@ -45,7 +46,7 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
 .st::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--c,var(--grey));
   box-shadow:inset 0 0 0 1.5px var(--r,transparent)}
 .st.queued{--c:#fff;--r:var(--ring)}
-.st.working,.st.waiting{--c:var(--amber)}
+.st.starting,.st.working,.st.waiting{--c:var(--amber)}
 .st.answered{--c:var(--green)}
 .st.declined{--c:var(--grey)}
 .st.failed{--c:var(--red)}
@@ -86,6 +87,28 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
 .list .when{font-size:13px;color:var(--ink2);white-space:nowrap;text-align:right}
 .list .st{grid-column:1}
 .list .new{background:#f2faf9}
+.whline{margin:0 0 16px;padding:10px 14px;background:var(--surface);border:1px solid var(--line);
+  border-left:3px solid var(--amber);border-radius:8px;font-size:14px}
+.whline[hidden]{display:none}
+
+/* glossary */
+.gloss .lede{font-size:15px;color:var(--ink2);margin:0 0 8px}
+.gl{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.ge{padding:14px 16px;border-top:1px solid var(--line-soft)}
+.ge:first-child{border-top:0}
+.gn{font-weight:600;font-size:15px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ge p{margin:4px 0 0;font-size:15px}
+.cert{font-size:12px;font-weight:500;border:1px solid var(--acc-line);background:var(--accs);
+  color:var(--acc-ink);border-radius:4px;padding:0 6px}
+.gl details{font-size:13px;margin-top:6px}
+.gl summary{color:var(--ink2);cursor:pointer;padding:6px 0;width:fit-content}
+.gl summary:hover{color:var(--ink)}
+.gl .dk{color:var(--ink2);font-size:12px;margin:8px 0 3px}
+.cols{display:flex;flex-wrap:wrap;gap:4px}
+.gl code{background:var(--chip);border-radius:4px;padding:1px 5px}
+.srcs{margin:0;padding-left:18px}
+.tables details{padding:6px 16px 10px;margin:0}
+.tables summary{color:var(--ink);font-size:14px;font-weight:500}
 
 /* conversation */
 .main{display:grid;grid-template-columns:minmax(0,1fr) 0;transition:grid-template-columns .2s;min-height:0}

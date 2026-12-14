@@ -75,6 +75,7 @@ from answer_lineage.receipt import (
 )
 from answer_lineage.submissions import SUBMISSIONS_LOG, Submissions
 from answer_lineage.views import RunNotAnswered, asker_view, reviewer_view
+from answer_lineage.warehouse import DatabricksWarehouse, Gatekeeper, Warehouse
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -395,12 +396,16 @@ class Gate:
         ledger: Ledger,
         glossary: Glossary,
         engine: Engine,
+        warehouse: Warehouse,
         receipts_dir: Path,
     ) -> None:
         self.schema = schema
         self.ledger = ledger
         self.glossary = glossary
         self.engine = engine
+        self.warehouse = warehouse
+        self.gatekeeper = Gatekeeper(warehouse)
+        """Holds a browser question back from the runners until the warehouse runs."""
         self.receipt_log = receipts_dir / RECEIPT_LOG
         self.profile = ledger.profile()
         self.questions = Questions()
@@ -1024,7 +1029,12 @@ def main() -> None:
     except (SettingsError, ValueError) as error:
         sys.exit(f"the gate cannot start: {error}")
     ledger = load_ledger(_REPO / "ledger" / "flights.jsonl")
-    gate = Gate(schema, ledger, glossary, DatabricksEngine(settings), settings.receipts_dir)
+    warehouse = DatabricksWarehouse(
+        settings.databricks_host, settings.warehouse_id, settings.client_id, settings.client_secret
+    )
+    gate = Gate(
+        schema, ledger, glossary, DatabricksEngine(settings), warehouse, settings.receipts_dir
+    )
     uvicorn.run(gate_app(settings, gate), host="0.0.0.0", port=settings.gate_port)
 
 

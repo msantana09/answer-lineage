@@ -9,7 +9,11 @@ another site open in the same browser can do neither. The pages reach only the r
   for a reply, and every question asked here, newest first, with its status and when it was
   asked; with none yet, example questions that fill the box. `GET /?again={run id}` fills the box
   with that run's question. Its script reads `GET /api/runs/{run id}` every 2 seconds for each
-  question still going and swaps in its new status, adding or removing its waiting card.
+  question still going and swaps in its new status, adding or removing its waiting card, and
+  reads `GET /api/warehouse` to show a line about the warehouse while it is not running, every 5
+  seconds until it runs.
+- `GET /glossary`: the certified measures and the glossary's terms by group, each with its
+  meaning, and the columns and sources behind it a click away; then the data's columns.
 - `POST /runs`: holds a question for the runner and opens its page; an empty question gets the
   home page back with an error and status 400.
 - `GET /runs/{run id}`: the question as a conversation: the question, each step the agent took,
@@ -25,7 +29,9 @@ another site open in the same browser can do neither. The pages reach only the r
   links the reviewer view from an answered or declined run.
 - `POST /runner/claim` and `POST /runner/{run id}/done`: scripts/serve_ui_runs.sh, holding the
   asker's token, takes the oldest question no runner has taken for the agent it runs
-  (`{"agent": "claude"}` or `"codex"`; 204 when there is none) and reports how its agent exited
+  (`{"agent": "claude"}` or `"codex"`; 204 when there is none, or while the warehouse is not
+  running: the gate starts it, and fails the waiting questions when it cannot; see
+  `warehouse.py`) and reports how its agent exited
   (`{"exit": n}`) or why it has no exit status (`{"reason": "..."}`). An agent's token opens
   neither.
 
@@ -36,10 +42,12 @@ little script; they load nothing from elsewhere.
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio.to_thread
 from starlette.requests import Request
 from starlette.responses import (
     HTMLResponse,
@@ -67,6 +75,7 @@ from answer_lineage.parts import (
 )
 from answer_lineage.submissions import NotRunning, Submission
 from answer_lineage.views import AGENT_NAMES
+from answer_lineage.warehouse import describe
 
 if TYPE_CHECKING:
     from answer_lineage.gate import AskerRoutes, Gate
@@ -94,7 +103,7 @@ _PLACEHOLDER = "What share of flights arrived on time last summer?"
 
 _SCRIPT = """
 (() => {
-  const LIVE = ['queued', 'working', 'waiting'];
+  const LIVE = ['queued', 'starting', 'working', 'waiting'];
   const FORMS = {
     minute: {hour: '2-digit', minute: '2-digit'},
     second: {hour: '2-digit', minute: '2-digit', second: '2-digit'},
@@ -122,6 +131,18 @@ _SCRIPT = """
       box.focus();
     }));
   }
+  // Home: a line about the warehouse while it is not running, read again every 5 seconds.
+  const warehouse = document.getElementById('warehouse');
+  const readWarehouse = () => fetch('/api/warehouse', {cache: 'no-store'})
+    .then((r) => (r.ok ? r.json() : null))
+    .then((w) => {
+      if (!w) return;
+      warehouse.textContent = w.text || '';
+      warehouse.hidden = !w.text;
+      if (!w.running) setTimeout(readWarehouse, 5000);
+    }, () => setTimeout(readWarehouse, 5000));
+  if (warehouse) readWarehouse();
+
   const cards = document.getElementById('waiting');
   const card = (row, agent) => {
     const shown = document.createElement('div');
@@ -212,7 +233,7 @@ _SCRIPT = """
     const s = Math.max(0, Math.floor((Date.now() - since) / 1000));
     shown.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
   };
-  if (status === 'queued') { tick(); setInterval(tick, 1000); }
+  if (status === 'queued' || status === 'starting') { tick(); setInterval(tick, 1000); }
 
   const poll = () => state(id, '?lines=' + lines).then((s) => {
     if (s && (s.status !== status || (s.waiting || '') !== waiting)) { location.reload(); return; }
@@ -291,7 +312,7 @@ class Status:
     """Where a run stands, as its page and the home page show it."""
 
     key: str
-    """queued, working, waiting, answered, declined or failed."""
+    """queued, starting, working, waiting, answered, declined or failed."""
     reason: str | None = None
     """Why a failed run failed, as the runner or the gate recorded it."""
     cause: str | None = None
@@ -306,20 +327,31 @@ def agent_name(agent: str | None) -> str:
     return "" if agent is None else AGENT_NAMES[agent]
 
 
-def run_status(submission: Submission, lines: Sequence[Mapping[str, Any]], waiting: bool) -> Status:
-    """A run's status from its submission, its receipt lines and whether a question of it waits.
+def run_status(
+    submission: Submission,
+    lines: Sequence[Mapping[str, Any]],
+    waiting: bool,
+    warehouse_starting: bool,
+) -> Status:
+    """A run's status from its submission, its receipt lines, whether a question of it waits and
+    whether questions wait for the warehouse to start.
 
-    A done run that recorded an answer is answered, or declined when its last answer declines,
-    whatever the agent's exit status and even when the runner or a gate restart ended it; one that
-    recorded none failed: the runner stopped or the gate restarted during it, its agent finished
-    without answering, or its agent exited with an error."""
-    if not submission.claimed:
-        return Status("queued")
+    A run no runner has taken is queued, or starting while the warehouse starts; it fails when the
+    warehouse cannot take it, with the reason the gate gave in the asker's words. A done run that
+    recorded an answer is answered, or declined when its last answer declines, whatever the agent's
+    exit status and even when the runner or a gate restart ended it; one that recorded none failed:
+    the runner stopped or the gate restarted during it, its agent finished without answering, or
+    its agent exited with an error."""
+    if not submission.claimed and not submission.done:
+        return Status("starting" if warehouse_starting else "queued")
     if not submission.done:
         return Status("waiting" if waiting else "working")
     answers = [line for line in lines if line["kind"] == "answer"]
     if answers:
         return Status("declined" if answers[-1].get("declined", False) else "answered")
+    if not submission.claimed:
+        reason = submission.reason or ""
+        return Status("failed", reason, reason)
     if submission.reason is not None:
         return Status("failed", submission.reason, "The service stopped while this was running.")
     agent = agent_name(submission.agent)
@@ -483,6 +515,14 @@ def _thread(run: _Run, glossary: Glossary) -> str:
     key = run.status.key
     if key == "queued":
         items.append(_sys("Not picked up yet · <span data-elapsed>0:00</span>", css="idle"))
+    elif key == "starting":
+        items.append(
+            _sys(
+                "Starting the data warehouse. Your question starts once it's running · "
+                "<span data-elapsed>0:00</span>",
+                css="live",
+            )
+        )
     elif key == "working":
         dots = '<span class="dots" aria-label="working"><i></i><i></i><i></i></span>'
         items.append(_sys(f"{escape(run.agent)} is working {dots}", css="live"))
@@ -498,9 +538,9 @@ def _composer(run: _Run) -> str:
     home once the question has ended."""
     key = run.status.key
     run_id = escape(run.submission.run_id)
-    if key in ("queued", "working"):
+    if key in ("queued", "starting", "working"):
         placeholder = (
-            "Not started yet" if key == "queued" else f"{escape(run.agent)} is working on it"
+            f"{escape(run.agent)} is working on it" if key == "working" else "Not started yet"
         )
         return (
             f'<div><input disabled placeholder="{placeholder}" aria-label="Your answer">'
@@ -526,6 +566,7 @@ def _steps(run: _Run, glossary: Glossary) -> str:
         )
     empty = {
         "queued": "Nothing yet: the question hasn't been picked up.",
+        "starting": "Nothing yet: the question hasn't been picked up.",
         "failed": "It stopped before its first step.",
     }.get(run.status.key, "Nothing yet.")
     return f'<p class="empty">{empty}</p>'
@@ -608,9 +649,15 @@ class Ui:
             Route("/runs/{run_id}/views/{view}", self.view, methods=["GET"]),
             Route("/api/runs/{run_id}", self.run_state, methods=["GET"]),
             Route("/api/runs/{run_id}/questions/{question_id}", self.reply, methods=["POST"]),
+            Route("/api/warehouse", self.warehouse, methods=["GET"]),
+            Route("/glossary", self.glossary, methods=["GET"]),
             Route("/runner/claim", self.claim, methods=["POST"]),
             Route("/runner/{run_id}/done", self.done, methods=["POST"]),
         ]
+
+    def _starting(self) -> bool:
+        """Whether questions wait for the warehouse to start."""
+        return self.gate.gatekeeper.starting_since is not None
 
     # The home page and asking
 
@@ -651,8 +698,9 @@ class Ui:
                 for q in {q.run_id: q for q in waiting}.values()
             )
             rows = []
+            starting = self._starting()
             for s in submissions:
-                status = run_status(s, by_run.get(s.run_id, []), s.run_id in waiting_runs)
+                status = run_status(s, by_run.get(s.run_id, []), s.run_id in waiting_runs, starting)
                 new = ' class="new"' if status.key == "waiting" else ""
                 rows.append(
                     f'<a href="/runs/{escape(s.run_id)}"{new} data-run="{escape(s.run_id)}" '
@@ -664,8 +712,12 @@ class Ui:
                 f'<div id="waiting">{cards}</div><h2>Your questions</h2>'
                 f'<div class="list">{"".join(rows)}</div>'
             )
-        top = '<a class="brand" href="/">answer-lineage</a>'
-        main = f'<main class="home"><div>{form}{listing}</div></main>'
+        top = (
+            '<a class="brand" href="/">answer-lineage</a>'
+            '<a class="toplink" href="/glossary">Glossary</a>'
+        )
+        line = '<p class="whline" id="warehouse" role="status" hidden></p>'
+        main = f'<main class="home"><div>{line}{form}{listing}</div></main>'
         return _page("Ask about US flights", top, main)
 
     async def submit(self, request: Request) -> Response:
@@ -692,7 +744,7 @@ class Ui:
             submission,
             lines,
             asked,
-            run_status(submission, lines, asked is not None),
+            run_status(submission, lines, asked is not None, self._starting()),
             agent_name(submission.agent),
         )
 
@@ -781,6 +833,23 @@ class Ui:
         if not isinstance(body, dict) or len(body) != 1 or agent not in AGENT_NAMES:
             names = " or ".join(f'"{name}"' for name in AGENT_NAMES)
             return JSONResponse({"error": f'send {{"agent": {names}}}'}, status_code=400)
+        gatekeeper = self.gate.gatekeeper
+        if not self.submissions.unclaimed():
+            gatekeeper.idle()
+            return Response(status_code=204)
+        readiness = await anyio.to_thread.run_sync(gatekeeper.check)
+        if readiness.cause is not None:
+            for waiting in self.submissions.unclaimed():
+                self.submissions.give_up(waiting.run_id, readiness.cause)
+            return Response(status_code=204)
+        if readiness.since is not None:
+            for waiting in self.submissions.unclaimed():
+                submitted_at = datetime.fromisoformat(waiting.submitted_at)
+                if gatekeeper.timed_out(submitted_at, readiness.since):
+                    self.submissions.give_up(waiting.run_id, gatekeeper.timeout_cause())
+            if not self.submissions.unclaimed():
+                gatekeeper.idle()
+            return Response(status_code=204)
         submission = self.submissions.claim(agent)
         if submission is None:
             return Response(status_code=204)
@@ -791,6 +860,87 @@ class Ui:
                 "agent": submission.agent,
             }
         )
+
+    # The warehouse and the glossary
+
+    async def warehouse(self, request: Request) -> Response:
+        """Whether the warehouse runs, with the line the home page shows while it does not."""
+        try:
+            state = await anyio.to_thread.run_sync(self.gate.warehouse.state)
+        except Exception as error:
+            text = f"The app couldn't check the data warehouse: {error}"
+            return JSONResponse({"running": False, "text": text})
+        return JSONResponse({"running": state.name == "RUNNING", "text": describe(state)})
+
+    async def glossary(self, request: Request) -> Response:
+        """The glossary: the certified measures, then each group of terms, every entry with its
+        meaning, and the columns and sources behind it a click away; then the data's columns."""
+        glossary = self.gate.glossary
+        sources = glossary.sources
+
+        def behind(columns: Sequence[str], keys: Sequence[str], extra: str = "") -> str:
+            named = "".join(f"<code>{escape(column)}</code>" for column in columns)
+            cited = "".join(
+                "<li>"
+                + (
+                    f'<a href="{escape(sources[key].url or "")}" rel="noreferrer">'
+                    f"{escape(sources[key].title)}</a>"
+                    if sources[key].url
+                    else escape(sources[key].title)
+                )
+                + "</li>"
+                for key in keys
+            )
+            return (
+                "<details><summary>Columns and sources</summary>"
+                f'<div class="dk">Columns</div><div class="cols">{named}</div>{extra}'
+                f'<div class="dk">Sources</div><ul class="srcs">{cited}</ul></details>'
+            )
+
+        measures = "".join(
+            f'<div class="ge"><div class="gn">{escape(m.name)}'
+            '<span class="cert">Certified</span></div>'
+            f"<p>{escape(m.definition)}</p>"
+            + behind(
+                m.calculation.columns(),
+                m.sources,
+                '<div class="dk">Counted on top</div>'
+                f"<code>{escape(m.calculation.top)}</code>"
+                '<div class="dk">Counted underneath</div>'
+                f"<code>{escape(m.calculation.bottom or 'every flight')}</code>",
+            )
+            + "</div>"
+            for m in glossary.measures
+        )
+        groups: dict[str, list[str]] = {}
+        for term in glossary.terms:
+            groups.setdefault(term.group, []).append(
+                f'<div class="ge"><div class="gn">{escape(term.name)}</div>'
+                f"<p>{escape(term.definition)}</p>{behind(term.columns, term.sources)}</div>"
+            )
+        terms = "".join(
+            f'<h2>{escape(group)}</h2><div class="gl">{"".join(entries)}</div>'
+            for group, entries in groups.items()
+        )
+        schema = self.gate.schema
+        tables = "".join(
+            f"<details><summary>The {escape(table)} table: {len(columns)} columns</summary>"
+            '<table class="data"><thead><tr><th>Column</th><th>Type</th></tr></thead><tbody>'
+            + "".join(
+                f"<tr><td><code>{escape(column)}</code></td><td>{escape(kind)}</td></tr>"
+                for column, kind in columns.items()
+            )
+            + "</tbody></table></details>"
+            for table, columns in schema.tables.items()
+        )
+        main = (
+            '<main class="home gloss"><div><h1>Glossary</h1>'
+            '<p class="lede">The terms the data defines. Use them in a question and the agent '
+            "reads them as written here.</p>"
+            f'<h2>Certified measures</h2><div class="gl">{measures}</div>{terms}'
+            f'<h2>The data</h2><div class="gl tables">{tables}</div></div></main>'
+        )
+        return _page("Glossary", _BACK, main)
 
     async def done(self, request: Request) -> Response:
         if not self.asker.is_asker(request):

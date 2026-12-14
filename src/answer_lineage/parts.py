@@ -24,6 +24,7 @@ TimeForm = Literal["minute", "second", "day"]
 
 STATUS_WORDS = {
     "queued": "Waiting to start",
+    "starting": "Starting the warehouse",
     "working": "Working",
     "waiting": "Waiting for you",
     "answered": "Answered",

@@ -12,6 +12,7 @@ from answer_lineage.gate import RECEIPT_LOG, Gate, Result
 from answer_lineage.glossary import load_glossary
 from answer_lineage.ledger import load_ledger, load_schema
 from answer_lineage.report import Answer, Question, Reference, main, unstated, verdict
+from answer_lineage.warehouse import State
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = load_schema(ROOT / "schema" / "flights.json")
@@ -43,12 +44,22 @@ class Rows:
         return self.result
 
 
+class Running:
+    """A warehouse that is always running."""
+
+    def state(self) -> State:
+        return State("RUNNING")
+
+    def start(self) -> None:
+        raise AssertionError("a running warehouse is never started")
+
+
 class Recorder:
     """Writes a run directory as run_questions.sh does, its receipt log by the gate itself."""
 
     def __init__(self, directory: Path) -> None:
         self.dir = directory
-        self.gate = Gate(SCHEMA, LEDGER, GLOSSARY, Rows(("n",), (1234,)), directory)
+        self.gate = Gate(SCHEMA, LEDGER, GLOSSARY, Rows(("n",), (1234,)), Running(), directory)
         self.runs: list[dict[str, Any]] = []
         self.failed: list[dict[str, Any]] = []
         self.references: list[str] = []

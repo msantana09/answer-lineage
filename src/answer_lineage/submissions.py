@@ -11,7 +11,8 @@ Every change is appended to `submissions.jsonl` beside the receipt log, one even
 gate restart keeps the list. A run that was taken but not reported done when the gate stopped is
 done from the next start on, with the gate's restart as its reason: it shows as failed unless its
 agent had already recorded an answer. The agent's waiting question, if it had one, went with the
-gate.
+gate. A submission can also end before any runner takes it, when the warehouse cannot take it
+(`warehouse.py`); its reason is then in the asker's words.
 """
 
 import json
@@ -76,11 +77,19 @@ class Submissions:
 
     def claim(self, agent: str) -> Submission | None:
         """Take the oldest submission no runner has taken, for `agent` to run; None when every one
-        is taken."""
-        waiting = next((s for s in self._runs.values() if not s.claimed), None)
+        is taken or done."""
+        waiting = next(iter(self.unclaimed()), None)
         if waiting is not None:
             self._write({"event": "claimed", "run_id": waiting.run_id, "agent": agent})
         return waiting
+
+    def unclaimed(self) -> list[Submission]:
+        """The submissions no runner has taken that have not ended, oldest first."""
+        return [s for s in self._runs.values() if not s.claimed and not s.done]
+
+    def give_up(self, run_id: str, reason: str) -> None:
+        """End a submission no runner took, with why, in the asker's words."""
+        self._write({"event": "done", "run_id": run_id, "reason": reason})
 
     def finish(self, run_id: str, exit: int | None, reason: str | None) -> Submission:
         """Record that a taken run is done, with its agent's exit status or why it has none;
