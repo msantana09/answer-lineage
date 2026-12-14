@@ -827,7 +827,7 @@ async def test_a_number_from_an_earlier_query_of_the_run_is_noted_apart_from_the
         structured(await client.call_tool("run_query", {"sql": by_state, "question": "states"}))
         arguments = {
             "sql": sql,
-            "text": "35.7% arrive late, against 19.9% before 5 pm, 42% from state 7.",
+            "text": "35.7% arrive late, against 19.9% before 5 pm, 42% on 5 routes from state 7.",
         }
         structured(await client.call_tool("answer", arguments))
         async with asker(url) as http:
@@ -838,11 +838,11 @@ async def test_a_number_from_an_earlier_query_of_the_run_is_noted_apart_from_the
     assert [(n["written"], n["matched"], n["also_in"]) for n in line["prose"]] == [
         ("35.7%", True, []),
         ("19.9%", False, ["earlier query"]),
-        ("5", False, []),
         ("42%", False, []),
+        ("5", False, []),
         ("7", False, ["earlier query"]),
     ]
-    assert re.findall(r'<span class="d">([^<]*)</span>', page) == ["19.9%", "5", "42%", "7"]
+    assert re.findall(r'<span class="d">([^<]*)</span>', page) == ["19.9%", "42%", "5", "7"]
     assert numbers_shown(page)[1] == ("19.9%", "Matches an earlier query's result")
     assert "2 numbers not in the result" in review
     assert "Noted 19.9% (in an earlier query's result)" in review

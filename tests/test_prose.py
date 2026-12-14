@@ -63,8 +63,12 @@ def test_a_whole_number_does_not_match_a_value_below_its_last_digit(
     assert [found for _, found, _ in checked(text, [{"value": value}])] == [matched]
 
 
-def test_years_and_calendar_dates_are_not_checked() -> None:
-    text = "From June 1 to 8/31/2026, in summer 2026 (2026-06-01 on), 78% were on time."
+def test_years_calendar_dates_and_clock_times_are_not_checked() -> None:
+    # Run 20261214T193240Z-ui.440afe2101e0: "between 5:00 pm and midnight" listed 5 and 00.
+    text = (
+        "From June 1 to 8/31/2026, in summer 2026 (2026-06-01 on), 78% of flights between "
+        "5:00 pm and midnight (17:00 to 23:59), or after 9 pm, were on time."
+    )
     assert checked(text, [{"on_time": Decimal("0.78")}]) == [("78%", True, ())]
 
 

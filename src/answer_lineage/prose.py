@@ -1,8 +1,9 @@
 """Checking the numbers in an agent's written answer against the final query's result.
 
-Every number in the text is checked except years and calendar dates. A number matches when a
-result value, rounded to the digits the text shows, equals it; before a `%` sign or the word
-`percent`, the value times 100 matches too, so `70.3%` matches 0.7034 as well as 70.3. A number
+Every number in the text is checked except years, calendar dates and clock times. A number
+matches when a result value, rounded to the digits the text shows, equals it; before a `%` sign
+or the word `percent`, the value times 100 matches too, so `70.3%` matches 0.7034 as well as
+70.3. A number
 followed by `thousand`, `million` or `billion` is scaled first, and its shown digits are scaled
 with it, so `13.6 million` matches 13,594,671. Rounding applies only to a value with a
 significant digit at or above the last digit shown; a smaller value matches only when equal, so
@@ -34,13 +35,15 @@ _MONTHS = (
     "january|february|march|april|may|june|july|august|september|october|november|december|"
     "jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec"
 )
-# Calendar dates, removed before numbers are read: 2026-06-01, 6/1/2026 or 6/1, and a day next
-# to a month's name (June 1, June 1st, 1 June).
-_DATES = re.compile(
+# Calendar dates and clock times, removed before numbers are read: 2026-06-01, 6/1/2026 or 6/1,
+# a day next to a month's name (June 1, June 1st, 1 June), and 17:00, 5:00 pm or 5 pm.
+_DATES_AND_TIMES = re.compile(
     rf"\b\d{{4}}-\d{{1,2}}-\d{{1,2}}\b"
     rf"|\b\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?\b"
     rf"|\b(?:{_MONTHS})\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
-    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{_MONTHS})\b",
+    rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{_MONTHS})\b"
+    r"|(?<![\d.])\d{1,2}:\d{2}(?:\s*[ap]\.?m\b\.?)?"
+    r"|(?<![\d.])\d{1,2}\s*[ap]\.?m\b\.?",
     re.IGNORECASE,
 )
 _NUMBER = re.compile(
@@ -75,7 +78,7 @@ def check_prose(
     query: str,
     earlier: Sequence[Mapping[str, Any]],
 ) -> tuple[ProseNumber, ...]:
-    """Each number in `text`, years and calendar dates left out, checked against the numbers in
+    """Each number in `text`, years, dates and clock times left out, checked against the numbers in
     `rows`, in the order the text writes them. `definition` is the definitions of the certified
     measures the agent names or the final query's rates are compared with, empty when there is
     none. `earlier` is the rows of the run's other queries, as their JSON lines hold them."""
@@ -118,9 +121,9 @@ class WrittenNumber:
 
 
 def written_numbers(text: str) -> list[WrittenNumber]:
-    """The numbers a text writes, in order, years and calendar dates left out."""
+    """The numbers a text writes, in order, years, calendar dates and clock times left out."""
     found = []
-    for match in _number_matches(_DATES.sub(" ", text)):
+    for match in _number_matches(_DATES_AND_TIMES.sub(" ", text)):
         number = _decimal(match["number"])
         percent = match["percent"] is not None
         scale = match["scale"]
@@ -134,13 +137,14 @@ def written_numbers(text: str) -> list[WrittenNumber]:
 
 def number_spans(text: str) -> list[tuple[int, int]]:
     """Where in `text` each number `written_numbers` finds is written, as (start, end) offsets in
-    the same order. Dates are blanked to the same length, so the offsets are the text's own."""
-    blanked = _DATES.sub(lambda date: " " * len(date[0]), text)
+    the same order. Dates and times are blanked to the same length, so the offsets are the
+    text's own."""
+    blanked = _DATES_AND_TIMES.sub(lambda date: " " * len(date[0]), text)
     return [match.span() for match in _number_matches(blanked)]
 
 
 def _number_matches(text: str) -> Iterator[re.Match[str]]:
-    """The number matches in a text whose dates are blanked, years left out."""
+    """The number matches in a text whose dates and times are blanked, years left out."""
     for match in _NUMBER.finditer(text):
         if _is_year(match["number"]) and match["percent"] is None and match["scale"] is None:
             continue
