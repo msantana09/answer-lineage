@@ -200,31 +200,34 @@ def test_a_strict_bound_is_read_as_the_last_value_it_lets_in(
 
 
 @pytest.mark.parametrize(
-    ("reply", "confirmed"),
+    ("times", "reply", "confirmed"),
     [
-        ("5pm to midnight (17:00–23:59)", True),
-        ("from 5 pm until 11:59 pm", True),
-        ("17:00 to 22:00", False),
+        ("CRSDepTime >= 1700 AND CRSDepTime <= 2359", "5pm to midnight (17:00–23:59)", True),
+        ("CRSDepTime >= 1700 AND CRSDepTime <= 2359", "from 5 pm until 11:59 pm", True),
+        ("CRSDepTime >= 1700 AND CRSDepTime <= 2359", "17:00 to 22:00", False),
+        # Run 20261214T193240Z-ui.440afe2101e0: the choice the agent offered, picked.
+        ("CRSDepTime >= 1700 AND CRSDepTime <= 2359", "5:00 pm to midnight", True),
+        ("CRSDepTime >= 1700 AND CRSDepTime < 2400", "5:00 pm to midnight", True),
+        ("CRSDepTime >= 1200 AND CRSDepTime < 1700", "noon to 5 pm", True),
+        ("CRSDepTime >= 1700 AND CRSDepTime <= 2359", "5 pm to 11 pm", False),
+        ("CRSDepTime >= 1700 AND CRSDepTime < 2100", "5 pm to 8 pm", False),
     ],
 )
 def test_a_clock_time_in_the_reply_confirms_the_time_the_query_compares_with(
-    reply: str, confirmed: bool
+    times: str, reply: str, confirmed: bool
 ) -> None:
-    sql = (
-        f"SELECT {ON_TIME} FROM flights "
-        "WHERE Origin = 'DEN' AND CRSDepTime >= 1700 AND CRSDepTime <= 2359"
-    )
+    sql = f"SELECT {ON_TIME} FROM flights WHERE Origin = 'DEN' AND {times}"
     evening = Answered(question_id="q1", question="Which departures are evening?", reply=reply)
     citations = (Citation(question_id="q1", columns=("CRSDepTime",)),)
 
-    times = [
+    tags = [
         a.tag
         for a in compared(sql, citations=citations, answered=(evening,)).assumptions
         if "CRSDepTime" in a.sql
     ]
 
-    assert len(times) == 2
-    assert all(tag == "you said" for tag in times) is confirmed
+    assert len(tags) == 2
+    assert all(tag == "you said" for tag in tags) is confirmed
 
 
 @pytest.mark.parametrize(

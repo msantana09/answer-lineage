@@ -822,11 +822,8 @@ def _confirmed(expression: exp.Expr, reply: str, flag_words: Mapping[str, tuple[
         elif literal.is_string:
             if value.lower() not in words:
                 return False
-        else:
-            if step and value.isdigit():
-                value = str(int(value) + step)
-            if not _number_in(value, words):
-                return False
+        elif not _number_in(value, step, words):
+            return False
     return True
 
 
@@ -889,23 +886,39 @@ def _flag_said(
     return not left_out if is_one else left_out
 
 
-def _number_in(value: str, words: str) -> bool:
-    """A number is in a reply written as itself, or, when it reads as a clock time the way the
-    data writes local times (1700), as that time: `17:00` or `5 pm`."""
-    if re.search(rf"(?<![\d.]){re.escape(value)}(?![\d])", words):
+def _number_in(value: str, step: int, words: str) -> bool:
+    """A number is in a reply written as the last value its bound lets in (`step`, see
+    `_strict_step`), or, when it reads as a clock time the way the data writes local times
+    (1700, 2400 for the end of the day), as that time. A strict bound's clock time is in a reply
+    written as the bound itself ("before 5 pm" for `< 1700`) or as the last minute it lets in."""
+    last = str(int(value) + step) if step and value.isdigit() else value
+    if re.search(rf"(?<![\d.]){re.escape(last)}(?![\d])", words):
         return True
     if not value.isdigit() or len(value) not in (3, 4):
         return False
     hour, minute = divmod(int(value), 100)
-    if hour > 23 or minute > 59:
+    if minute > 59 or hour > 24 or (hour == 24 and minute):
         return False
+    times = {(hour % 24, minute)}
+    if step:
+        times.add(divmod((hour * 60 + minute + step) % (24 * 60), 60))
+    return any(_clock_said(hour, minute, words) for hour, minute in times)
+
+
+def _clock_said(hour: int, minute: int, words: str) -> bool:
+    """Whether a reply writes a clock time: `17:00`, `5 pm`, `5:00 pm`, and `noon` for 12:00 or
+    `midnight` for the first or the last minute of the day."""
     twelve, half = hour % 12 or 12, "am" if hour < 12 else "pm"
     minutes = f":{minute:02d}" if minute else "(?::00)?"
-    forms = (
+    forms = [
         rf"(?<![\d:]){hour}:{minute:02d}(?![\d])",
         rf"(?<![\d:]){hour:02d}:{minute:02d}(?![\d])",
         rf"(?<![\d:]){twelve}{minutes}\s*{half}\b",
-    )
+    ]
+    if (hour, minute) in ((0, 0), (23, 59)):
+        forms.append(r"\bmidnight\b")
+    if (hour, minute) == (12, 0):
+        forms.append(r"\b(?:noon|midday)\b")
     return any(re.search(form, words) for form in forms)
 
 
