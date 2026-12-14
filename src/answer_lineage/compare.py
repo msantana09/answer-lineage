@@ -541,9 +541,29 @@ def _confirmed(expression: exp.Expr, reply: str) -> bool:
         else:
             if step and value.isdigit():
                 value = str(int(value) + step)
-            if not re.search(rf"(?<![\d.]){re.escape(value)}(?![\d])", words):
+            if not _number_in(value, words):
                 return False
     return True
+
+
+def _number_in(value: str, words: str) -> bool:
+    """A number is in a reply written as itself, or, when it reads as a clock time the way the
+    data writes local times (1700), as that time: `17:00` or `5 pm`."""
+    if re.search(rf"(?<![\d.]){re.escape(value)}(?![\d])", words):
+        return True
+    if not value.isdigit() or len(value) not in (3, 4):
+        return False
+    hour, minute = divmod(int(value), 100)
+    if hour > 23 or minute > 59:
+        return False
+    twelve, half = hour % 12 or 12, "am" if hour < 12 else "pm"
+    minutes = f":{minute:02d}" if minute else "(?::00)?"
+    forms = (
+        rf"(?<![\d:]){hour}:{minute:02d}(?![\d])",
+        rf"(?<![\d:]){hour:02d}:{minute:02d}(?![\d])",
+        rf"(?<![\d:]){twelve}{minutes}\s*{half}\b",
+    )
+    return any(re.search(form, words) for form in forms)
 
 
 def _strict_step(literal: exp.Literal) -> int:
