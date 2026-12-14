@@ -66,6 +66,7 @@ _PART_WORDS = {
     "counting": "Counting",
 }
 _ELSEWHERE = {
+    "earlier query": "in an earlier query's result",
     "question": "in the question",
     "asker's replies": "in the asker's replies",
     "measure definition": "in the certified definition",

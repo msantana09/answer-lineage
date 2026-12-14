@@ -801,6 +801,53 @@ async def test_an_answer_runs_its_query_and_is_compared_checked_and_viewable(tmp
     assert not_asked_here.status_code == 404
 
 
+class EarlierThenFinal(RecordingEngine):
+    """Answers the first statement with one rate, the second with flight counts by state code,
+    and every later one with another rate."""
+
+    def run(self, sql: str) -> Result:
+        self.statements.append(sql)
+        if len(self.statements) == 2:
+            return Result(columns=("OriginStateFips", "flights"), rows=(("36", 7),))
+        value = Decimal("19.9") if len(self.statements) == 1 else Decimal("35.7")
+        return Result(columns=("pct_late",), rows=((value,),))
+
+
+@pytest.mark.anyio
+async def test_a_number_from_an_earlier_query_of_the_run_is_noted_apart_from_the_final_result(
+    tmp_path: Path,
+):
+    # Run 20261214T184240Z-ui.458abbfaeab2: the 19.9% for flights before 5 pm came from a check
+    # query, and was shown as found nowhere.
+    sql = "SELECT AVG(CASE WHEN ArrDel15 = 1 THEN 1 ELSE 0 END) AS pct_late FROM flights"
+    # A code or a raw column an earlier query returns is no figure it computed.
+    by_state = "SELECT OriginStateFips, COUNT(*) AS flights FROM flights GROUP BY OriginStateFips"
+    async with serving(EarlierThenFinal(), tmp_path) as url, agent(url, CLAUDE) as client:
+        structured(await client.call_tool("run_query", {"sql": sql, "question": "before 5 pm"}))
+        structured(await client.call_tool("run_query", {"sql": by_state, "question": "states"}))
+        arguments = {
+            "sql": sql,
+            "text": "35.7% arrive late, against 19.9% before 5 pm, 42% from state 7.",
+        }
+        structured(await client.call_tool("answer", arguments))
+        async with asker(url) as http:
+            page = (await http.get("/runs/run-1/asker")).text
+            review = plain((await http.get("/runs/run-1/reviewer")).text)
+
+    line = log_lines(tmp_path)[-1]
+    assert [(n["written"], n["matched"], n["also_in"]) for n in line["prose"]] == [
+        ("35.7%", True, []),
+        ("19.9%", False, ["earlier query"]),
+        ("5", False, []),
+        ("42%", False, []),
+        ("7", False, ["earlier query"]),
+    ]
+    assert re.findall(r'<span class="d">([^<]*)</span>', page) == ["19.9%", "5", "42%", "7"]
+    assert numbers_shown(page)[1] == ("19.9%", "Matches an earlier query's result")
+    assert "2 numbers not in the result" in review
+    assert "Noted 19.9% (in an earlier query's result)" in review
+
+
 @pytest.mark.anyio
 async def test_a_named_measure_with_no_rate_code_can_read_keeps_its_name_period_and_definition(
     tmp_path: Path,

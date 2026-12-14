@@ -15,7 +15,7 @@ DEFINITION = (
 
 
 def checked(text: str, rows: list[dict[str, object]]) -> list[tuple[str, bool, tuple[str, ...]]]:
-    numbers = check_prose(text, rows, QUESTION, ["June to August"], DEFINITION, QUERY)
+    numbers = check_prose(text, rows, QUESTION, ["June to August"], DEFINITION, QUERY, [])
     return [(number.written, number.matched, number.also_in) for number in numbers]
 
 

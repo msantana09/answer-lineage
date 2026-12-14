@@ -64,6 +64,7 @@ from answer_lineage.calls import Refused, Schema, check_statement, executed_sql
 from answer_lineage.compare import Answered, Citation, compare
 from answer_lineage.glossary import Entry, Glossary, load_glossary, search
 from answer_lineage.ledger import Ledger, Row, load_ledger, load_schema
+from answer_lineage.parts import envelope_rows
 from answer_lineage.prose import check_prose
 from answer_lineage.receipt import (
     NOTHING_ON_RECORD,
@@ -500,7 +501,8 @@ class Gate:
         `declined` records that the agent says the data cannot answer the question; its query
         then shows what the data does hold. Text holding a `{name}` blank is refused: the gate
         records the text as written, and the measure under the glossary's name for it. The
-        written answer's numbers are checked against the result, and the query's assumptions
+        written answer's numbers are checked against the result, a number that misses it against
+        the results of the run's earlier queries, and the query's assumptions
         compared with the certified measures its rates count or name and the asker's replies it
         cites. A later answer in the same run replaces this one; both stay in the log.
         """
@@ -541,8 +543,17 @@ class Gate:
         )
         counted = {measure, *(rate.measure for rate in comparison.rates)}
         definition = " ".join(m.definition for m in self.glossary.measures if m.name in counted)
+        earlier = []
+        for line in self.run_lines(run_id):
+            if line["kind"] != "query":
+                continue
+            computed = _computed_columns(check_statement(line["receipt"]["sql"], self.schema))
+            earlier += [
+                {name: value for name, value in row.items() if name.lower() in computed}
+                for row in envelope_rows(line["answer"])
+            ]
         prose = check_prose(
-            text, records, question, [asked.reply for asked in answered], definition, sql
+            text, records, question, [asked.reply for asked in answered], definition, sql, earlier
         )
         self._record(
             "answer",
@@ -622,6 +633,19 @@ class Gate:
         }
         with self.receipt_log.open("a", encoding="utf-8") as log:
             log.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def _computed_columns(tree: exp.Query) -> set[str]:
+    """The lowercased names of the outer select's columns that compute a value, not pass a
+    stored column through: a figure an earlier query worked out, never a code or a raw cell."""
+    select = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
+    if select is None:
+        raise ValueError("a checked query holds a SELECT")
+    return {
+        expression.alias_or_name.lower()
+        for expression in select.expressions
+        if not isinstance(expression.unalias(), exp.Column | exp.Star)
+    }
 
 
 class RepeatedNames(Exception):

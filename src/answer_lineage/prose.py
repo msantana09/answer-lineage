@@ -7,11 +7,13 @@ followed by `thousand`, `million` or `billion` is scaled first, and its shown di
 with it, so `13.6 million` matches 13,594,671. Rounding applies only to a value with a
 significant digit at or above the last digit shown; a smaller value matches only when equal, so
 `1` does not match 0.78 nor `0` match 0.12. A number that matches no result value is
-recorded with where else it appears: the question, the asker's replies, the definition of a
-certified measure the agent names or the final query's rates are compared with, or the final
-query. One found in the definition or the query (the 15 of "less than 15 minutes", the 0 of
-`ArrDel15 = 0`) is noted, not flagged; any other is flagged, so a reviewer can tell a quoted figure
-from an invented one. Everything else about the text (its verdict, its wording) is not checked.
+recorded with where else it appears: a figure an earlier query of the run computed (matched the
+same way; the caller passes only computed columns, never codes or stored values), the question,
+the asker's replies, the definition of a certified measure the agent names or the final query's
+rates are compared with, or the final query. One found in an earlier result, the definition or
+the query (the 15 of "less than 15 minutes", the 0 of `ArrDel15 = 0`) is noted, not flagged; any
+other is flagged, so a reviewer can tell a quoted figure from an invented one. Everything else
+about the text (its verdict, its wording) is not checked.
 """
 
 import re
@@ -22,8 +24,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-Source = Literal["question", "asker's replies", "measure definition", "final query"]
-NOTED: frozenset[Source] = frozenset({"measure definition", "final query"})
+Source = Literal[
+    "earlier query", "question", "asker's replies", "measure definition", "final query"
+]
+NOTED: frozenset[Source] = frozenset({"earlier query", "measure definition", "final query"})
 """Where an unmatched number comes from when it is noted, not flagged."""
 
 _MONTHS = (
@@ -69,12 +73,14 @@ def check_prose(
     replies: Iterable[str],
     definition: str,
     query: str,
+    earlier: Sequence[Mapping[str, Any]],
 ) -> tuple[ProseNumber, ...]:
     """Each number in `text`, years and calendar dates left out, checked against the numbers in
     `rows`, in the order the text writes them. `definition` is the definitions of the certified
     measures the agent names or the final query's rates are compared with, empty when there is
-    none."""
+    none. `earlier` is the rows of the run's other queries, as their JSON lines hold them."""
     values = [value for row in rows for value in _numbers_in_row(row)]
+    earlier_values = [value for row in earlier for value in _numbers_in_row(row, as_text=True)]
     elsewhere: dict[Source, set[Decimal]] = {
         "question": _plain_numbers(question),
         "asker's replies": {number for reply in replies for number in _plain_numbers(reply)},
@@ -87,6 +93,8 @@ def check_prose(
         also_in: tuple[Source, ...] = ()
         if not matched:
             also_in = tuple(name for name, seen in elsewhere.items() if written.number in seen)
+            if any(written.states(value) for value in earlier_values):
+                also_in = ("earlier query", *also_in)
         checked.append(ProseNumber(written=written.written, matched=matched, also_in=also_in))
     return tuple(checked)
 
@@ -139,14 +147,21 @@ def _number_matches(text: str) -> Iterator[re.Match[str]]:
         yield match
 
 
-def _numbers_in_row(row: Mapping[str, Any]) -> list[Decimal]:
-    """The numeric values of a result row; a decimal comes back from the warehouse as Decimal."""
+_DECIMAL_TEXT = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _numbers_in_row(row: Mapping[str, Any], as_text: bool = False) -> list[Decimal]:
+    """The numeric values of a result row; a decimal comes back from the warehouse as Decimal.
+    With `as_text`, a row read back from its JSON line, where a decimal is written as its digits,
+    a value that is only digits counts too."""
     numbers = []
     for value in row.values():
         if isinstance(value, bool):
             continue
         if isinstance(value, int | float | Decimal):
             numbers.append(Decimal(str(value)))
+        elif as_text and isinstance(value, str) and _DECIMAL_TEXT.fullmatch(value):
+            numbers.append(Decimal(value))
     return numbers
 
 

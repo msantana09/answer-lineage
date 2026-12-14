@@ -454,6 +454,8 @@ def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
     for index, number in enumerate(prose):
         if number["matched"]:
             found = '<span class="src q">Matches the final query\'s result</span>'
+        elif "earlier query" in number["also_in"]:
+            found = '<span class="src w">Matches an earlier query\'s result</span>'
         else:
             places = [_ALSO_IN[source] for source in number["also_in"] if source in _ALSO_IN]
             what = (
