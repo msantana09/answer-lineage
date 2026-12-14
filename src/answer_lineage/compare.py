@@ -7,9 +7,12 @@ Each assumption gets one tag:
 - `you said`: the agent cites the asker's reply for the columns it rests on, and every value it
   compares with (a date, a number, a code) is found in that reply; a strict bound counts as the
   last value it lets in, so `FlightDate < '2026-09-01'` is August 31. A date condition the agent
-  cites no reply for is the asker's too when every value it compares with is found in the
-  question they asked. Other values found in the question stay the agent's choice: "at LGA"
-  does not say whether the flights leave or reach LGA.
+  cites no reply for is the asker's too when the question they asked names every value it lets
+  in: its year, its month as a word, its quarter in quarter wording, its day beside its month,
+  or the first or last day of a named month, or of a named year when no month is named. Only a
+  condition that keeps values in (=, IN, BETWEEN, <, <=, >, >=) is credited so. Other values
+  found in the question stay the agent's choice: "at LGA" does not say whether the flights
+  leave or reach LGA.
 - `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
 - `agent's choice`: nothing certified or cited backs it.
 
@@ -496,7 +499,7 @@ class _Reader:
                 flags=(f"The agent cites the asker for this, but {reason}.",),
             )
         dated = bool(columns) and {_bare(c).lower() for c in columns} <= self.date_columns
-        if dated and _confirmed(expression, self.question):
+        if dated and _in_question(expression, self.question):
             return Assumption(part=part, sql=sql, columns=columns, tag="you said")
         return Assumption(part=part, sql=sql, columns=columns, tag="agent's choice")
 
@@ -600,3 +603,182 @@ def _date_in(date: tuple[int, int, int], words: str, years: set[str]) -> bool:
         return False
     last = calendar.monthrange(year, month)[1]
     return day in (1, last) or re.search(rf"\b{day}\b", words) is not None
+
+
+# The asker's question
+
+_KEEPS_VALUES = (exp.EQ, exp.In, exp.Between, exp.GTE, exp.LTE, exp.GT, exp.LT)
+_PERIOD_NAMES = {"year": ("year", "years"), "quarter": ("quarter",), "month": _MONTH_FUNCTIONS}
+_ORDINALS = {1: ("first", "1st"), 2: ("second", "2nd"), 3: ("third", "3rd"), 4: ("fourth", "4th")}
+_MAY_BEFORE = re.compile(r"\b(?:in|during|for|of|since|until|through|from|to|by)\s+$")
+_MAY_AFTER = re.compile(r"\s*(?:\d{1,2}(?:st|nd|rd|th)?|\d{4})\b")
+_Bound = Literal["equals", "lowest", "highest"]
+
+
+def _in_question(expression: exp.Expr, question: str) -> bool:
+    """Whether the asker's question names every value a date condition lets in. Stricter than
+    `_confirmed`, which reads a short reply to a question about dates: a question is free text,
+    so a year must be written in it, a month as a whole word ("may" only beside a number or
+    after a word like "in"), a quarter in quarter wording, and a day beside its month. A bound
+    that is a month's first or last day stands for that named month, and a year's for that year
+    when the question names no month. A condition that leaves values out (<>, NOT) is never
+    credited, and neither is a one-sided bound (`>=`, `<`, …) unless the same WHERE bounds its
+    column from the other side with a value the question names too: on its own, `>= March 1`
+    lets in every later month."""
+    if not isinstance(expression, _KEEPS_VALUES) or expression.find(exp.Not, exp.NEQ) is not None:
+        return False
+    words = question.lower()
+    compared: list[tuple[exp.Expr, exp.Expr, _Bound]] = []
+    if isinstance(expression, exp.In):
+        compared = [(expression.this, value, "equals") for value in expression.expressions]
+    elif isinstance(expression, exp.Between):
+        low, high = expression.args["low"], expression.args["high"]
+        compared = [(expression.this, low, "lowest"), (expression.this, high, "highest")]
+    elif (side := _one_side(expression)) is not None:
+        compared = [side]
+    strict = isinstance(expression, exp.GT | exp.LT)
+    named = bool(compared) and all(
+        _named(subject, value, bound, strict, words) for subject, value, bound in compared
+    )
+    if named and isinstance(expression, _ONE_SIDED):
+        return _closed(expression, compared[0], words)
+    return named
+
+
+_ONE_SIDED = (exp.GTE, exp.LTE, exp.GT, exp.LT)
+
+
+def _one_side(expression: exp.Expr) -> tuple[exp.Expr, exp.Expr, _Bound] | None:
+    """The subject, value and bound of a comparison with a literal on either side."""
+    if _literal(expression.expression) is not None:
+        return expression.this, expression.expression, _bound(expression, flipped=False)
+    if _literal(expression.this) is not None:
+        return expression.expression, expression.this, _bound(expression, flipped=True)
+    return None
+
+
+def _closed(expression: exp.Expr, side: tuple[exp.Expr, exp.Expr, _Bound], words: str) -> bool:
+    """Whether a condition ANDed with this one-sided bound in its WHERE bounds the same column
+    from the other side, with a value the question names."""
+    where = expression.find_ancestor(exp.Where)
+    if where is None:
+        return False
+    subject = _text(side[0])
+    for other in where.find_all(*_ONE_SIDED):
+        if other is expression or not _conjoined(other, where):
+            continue
+        opposite = _one_side(other)
+        if (
+            opposite is not None
+            and opposite[2] != side[2]
+            and _text(opposite[0]) == subject
+            and _named(*opposite, strict=isinstance(other, exp.GT | exp.LT), words=words)
+        ):
+            return True
+    return False
+
+
+def _conjoined(node: exp.Expr, where: exp.Where) -> bool:
+    """Whether only ANDs and parentheses stand between a condition and its WHERE."""
+    parent = node.parent
+    while parent is not where:
+        if not isinstance(parent, exp.And | exp.Paren):
+            return False
+        parent = parent.parent
+    return True
+
+
+def _bound(expression: exp.Expr, flipped: bool) -> _Bound:
+    if isinstance(expression, exp.EQ):
+        return "equals"
+    lowest = isinstance(expression, exp.GT | exp.GTE) != flipped
+    return "lowest" if lowest else "highest"
+
+
+def _literal(node: exp.Expr) -> exp.Literal | None:
+    """The literal a value is written as, bare or cast; None for anything else."""
+    if isinstance(node, exp.Cast):
+        node = node.this
+    return node if isinstance(node, exp.Literal) else None
+
+
+def _named(subject: exp.Expr, value: exp.Expr, bound: _Bound, strict: bool, words: str) -> bool:
+    """Whether the question names the value `subject` is compared with."""
+    literal = _literal(value)
+    if literal is None:
+        return False
+    step = 0 if not strict else 1 if bound == "lowest" else -1
+    text = literal.this
+    if isinstance(subject, exp.Column):
+        name = subject.name.lower()
+    elif isinstance(subject, exp.Func):
+        name = subject.sql_name().lower()
+    else:
+        name = ""
+    kind = next((kind for kind, names in _PERIOD_NAMES.items() if name in names), None)
+    if kind is not None:
+        if not text.isdigit():
+            return False
+        number = int(text) + step
+        if kind == "year":
+            return len(str(number)) == 4 and _year_named(number, words)
+        if kind == "quarter":
+            return number in _quarters_named(words)
+        return number in _question_months(words)
+    date = _iso_date(text) if literal.is_string else None
+    if date is None:
+        return False
+    return _date_named(_shifted(date, step), bound, words)
+
+
+def _year_named(year: int, words: str) -> bool:
+    return re.search(rf"(?<!\d){year}(?!\d)", words) is not None
+
+
+def _date_named(date: tuple[int, int, int], bound: _Bound, words: str) -> bool:
+    year, month, day = date
+    if not _year_named(year, words):
+        return False
+    if f"{year:04d}-{month:02d}-{day:02d}" in words:
+        return True
+    months = _question_months(words)
+    name = _MONTH_NAMES[month]
+    beside = rf"\b{name}\s+{day}(?:st|nd|rd|th)?\b|\b{day}(?:st|nd|rd|th)?\s+(?:of\s+)?{name}\b"
+    if month in months and re.search(beside, words):
+        return True
+    if bound == "equals":
+        return False
+    edge = 1 if bound == "lowest" else calendar.monthrange(year, month)[1]
+    if day != edge:
+        return False
+    return month in months or (not months and month == (1 if bound == "lowest" else 12))
+
+
+def _question_months(words: str) -> set[int]:
+    """The months a lower-cased question names as whole words, each month of a range like
+    `june to august` included; "may" counts only beside a number or after a word like "in"."""
+    named: set[int] = set()
+    for number, name in enumerate(_MONTH_NAMES):
+        if not name:
+            continue
+        for match in re.finditer(rf"\b{name}\b", words):
+            if name != "may" or (
+                _MAY_BEFORE.search(words, 0, match.start()) or _MAY_AFTER.match(words, match.end())
+            ):
+                named.add(number)
+                break
+    for start, end in _MONTH_RANGE.findall(words):
+        first, last = _MONTH_NAMES.index(start), _MONTH_NAMES.index(end)
+        span = range(first, last + 1) if first <= last else [*range(first, 13), *range(1, last + 1)]
+        named.update(span)
+    return named
+
+
+def _quarters_named(words: str) -> set[int]:
+    """The quarters a lower-cased question names: `q2`, `quarter 2`, `second quarter`."""
+    return {
+        number
+        for number, ordinals in _ORDINALS.items()
+        if re.search(rf"\bq{number}\b|\bquarter\s+{number}\b", words)
+        or any(re.search(rf"\b{ordinal}\s+quarter\b", words) for ordinal in ordinals)
+    }

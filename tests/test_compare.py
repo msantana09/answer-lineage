@@ -53,6 +53,54 @@ def test_the_certified_rate_over_the_asker_s_months_has_no_flag() -> None:
     assert comparison.flag_count == 0
 
 
+@pytest.mark.parametrize(
+    ("condition", "question", "credited"),
+    [
+        ("Year = 2025 AND Month = 3", "on-time rate in march 2025", True),
+        ("FlightDate BETWEEN '2025-03-01' AND '2025-03-31'", "on-time rate in march 2025", True),
+        ("FlightDate >= '2025-03-01' AND FlightDate < '2025-04-01'", "in march 2025?", True),
+        ("Month IN (6, 7, 8)", "on-time rate from june to august 2025", True),
+        ("Month = 5", "on-time rate in may 2025", True),
+        ("FlightDate = '2025-03-14'", "on-time rate on march 14, 2025", True),
+        ("FlightDate BETWEEN '2024-01-01' AND '2024-12-31'", "on-time rate in 2024", True),
+        ("FlightDate >= '2024-01-01' AND FlightDate < '2025-01-01'", "on-time rate in 2024", True),
+        ("Quarter = 2", "on-time rate in q2 2025", True),
+        ("Quarter = 1", "on-time rate in the first quarter of 2025", True),
+        # A year the question does not name is the agent's.
+        ("FlightDate BETWEEN '2024-03-01' AND '2024-03-31'", "on-time rate in march?", False),
+        ("Year = 2025", "on-time rate for flight 20251", False),
+        # A month named only inside another word, or "may" as a verb.
+        ("Month = 5", "which carrier may have the best on-time rate in 2025?", False),
+        ("Month = 3", "which flights marched out late in 2025?", False),
+        ("Month = 5", "maybe the mayor knows the on-time rate in 2025", False),
+        # A quarter needs quarter wording, not any number.
+        ("Quarter = 2", "which 2 airports had the best on-time rate in 2025?", False),
+        # A day needs its month beside it.
+        ("FlightDate = '2025-03-14'", "on-time rate in march 2025 at the 14 busiest", False),
+        # A condition that leaves the question's values out.
+        ("Year <> 2025", "on-time rate at lga in march 2025", False),
+        ("Year != 2025", "on-time rate at lga in march 2025", False),
+        ("NOT Month = 3", "on-time rate at lga in march 2025", False),
+        ("Month NOT IN (3)", "on-time rate at lga in march 2025", False),
+        # A range wider than the month the question names.
+        ("FlightDate BETWEEN '2025-01-01' AND '2025-03-31'", "on-time rate in march 2025", False),
+        # A bound on one side only lets in every later (or earlier) date.
+        ("FlightDate >= '2025-03-01'", "on-time rate in march 2025", False),
+        ("Year >= 2025", "on-time rate in 2025", False),
+        ("FlightDate >= '2025-03-01' OR FlightDate < '2025-04-01'", "in march 2025?", False),
+    ],
+)
+def test_only_dates_the_asker_s_question_names_are_credited_to_it(
+    condition: str, question: str, credited: bool
+) -> None:
+    sql = f"SELECT {ON_TIME} AS on_time FROM flights WHERE {condition}"
+
+    comparison = compared(sql, citations=(), answered=(), question=question)
+
+    periods = comparison.assumptions[1:]
+    assert periods and {a.tag for a in periods} == {"you said" if credited else "agent's choice"}
+
+
 def test_a_count_over_all_rows_with_month_columns_reads_as_the_same_rate() -> None:
     sql = (
         "SELECT 100.0 * SUM(CASE WHEN Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 0 THEN 1 "
