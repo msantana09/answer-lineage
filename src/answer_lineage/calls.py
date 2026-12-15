@@ -56,6 +56,9 @@ class Profile:
     """Columns that hold a short list of code values."""
     unique: frozenset[str]
     """Columns whose value identifies one row of their table."""
+    always_one: frozenset[str]
+    """Columns that hold 1 on every row: measured never NULL, with 1 as their least and their
+    greatest value. A sum of one counts rows."""
 
 
 CallKind = Literal["filter", "code meaning", "join", "date", "counting"]

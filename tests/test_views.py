@@ -5,8 +5,9 @@ from typing import Any
 
 import pytest
 
+from answer_lineage.compare import NO_CERTIFIED_MEASURE, compare
 from answer_lineage.glossary import Glossary, load_glossary
-from answer_lineage.ledger import load_schema
+from answer_lineage.ledger import load_ledger, load_schema
 from answer_lineage.parts import answer_text_html, step_summary
 from answer_lineage.receipt import envelope
 from answer_lineage.views import asker_view, reviewer_view
@@ -224,6 +225,49 @@ def test_each_rate_of_the_final_query_shows_the_measure_it_is_compared_with() ->
     reversed_row, certified_row = (row for row in table.split("<tr>") if "</td>" in row)
     assert "Counted as not meeting the measure (pct_late_of_completed)" in reversed_row
     assert "Counted as meeting the measure (on_time_rate)" in certified_row
+
+
+# Run 20261215T180126Z-ui.ba37c1f37152's final query.
+WORST_DELAYS = (
+    "SELECT Marketing_Airline_Network AS airline, COUNT(*) AS flights,"
+    " ROUND(AVG(CASE WHEN Cancelled = 0 AND Diverted = 0 THEN DepDelay END), 1) AS avg_dep_delay,"
+    " ROUND(AVG(CASE WHEN Cancelled = 0 AND Diverted = 0 THEN ArrDelay END), 1) AS avg_arr_delay,"
+    " ROUND(100 * AVG(CASE WHEN Cancelled = 0 AND Diverted = 0 THEN ArrDel15 END), 1)"
+    " AS pct_late_arr,"
+    " ROUND(100 * AVG(CASE WHEN Cancelled = 0 AND Diverted = 0 THEN DepDel15 END), 1)"
+    " AS pct_late_dep,"
+    " ROUND(100 * AVG(Cancelled), 1) AS pct_cancelled"
+    " FROM flights"
+    " WHERE OriginCityMarketID = '30977' AND FlightDate BETWEEN '2025-12-01' AND '2026-02-28'"
+    " GROUP BY Marketing_Airline_Network ORDER BY avg_dep_delay DESC"
+)
+
+
+def test_figures_no_certified_measure_covers_get_a_row_and_a_count_before_the_certified() -> None:
+    profile = load_ledger(ROOT / "ledger" / "flights.jsonl").profile()
+    question = "Which airline had the worst delays out of Chicago last winter?"
+    comparison = compare(WORST_DELAYS, SCHEMA, profile, GLOSSARY, None, (), (), question)
+    line = answer(
+        question=question,
+        sql=WORST_DELAYS,
+        measure=None,
+        based_on=[],
+        comparison=comparison.model_dump(mode="json"),
+    )
+
+    asker = asker_view([line], GLOSSARY)
+    reviewer = reviewer_view([line], GLOSSARY)
+
+    assert asker.index("Not certified: 4 figures</button>") < asker.index(
+        "Certified: Cancellation rate</button>"
+    )
+    assert "Claude&#x27;s own choices: 9</button>" in asker
+    table = reviewer.split('<table class="data">')[1].split("</table>")[0]
+    figure = next(row for row in table.split("<tr>") if "Figure (avg_dep_delay)" in row)
+    assert "<td>No certified measure</td>" in figure
+    assert escape(NO_CERTIFIED_MEASURE) in figure
+    assert "<td>Claude's choice</td>" in figure
+    assert "Figure (flights)" not in table
 
 
 def test_the_header_counts_flags_and_numbers_not_in_the_result_apart() -> None:

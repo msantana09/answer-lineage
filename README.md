@@ -46,7 +46,10 @@ Highlighted numbers were found in the final query's result; a dotted one was not
   asker's reply, or a date the question names) or the agent's choice. A difference from the
   certified calculation is flagged. Every rate in the query is compared on its own: with the
   measure the agent names, or the certified measure it counts, or counts the reverse of (a late
-  share against the on-time rate).
+  share against the on-time rate). Any other figure the query computes or orders by, such as an
+  average delay, is flagged as the agent's choice: no certified measure covers it. The first and
+  last date a query covers are no figure, nor is a text label (`MAX(OriginCityName)`), nor a sum of a column the ledger measures as
+  1 on every row (`SUM(Flights)` counts flights). HAVING conditions are listed with the filters.
 - **The number check** flags every number in the agent's written answer that is not in the final
   query's result, leaving out years, dates and clock times. One taken from the certified measure's
   definition, the final query (the 15 of "less than 15 minutes") or a figure an earlier query of

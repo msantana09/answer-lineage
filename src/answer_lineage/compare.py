@@ -20,23 +20,43 @@ Each assumption gets one tag:
 - `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
 - `agent's choice`: nothing certified or cited backs it.
 
-Every rate in the query's select lists is read, outermost select first, in the forms a rate is
-written in: an average of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0 END)`, `AVG(IF(c, 1,
-0))`, `AVG(CAST(c AS INT))`), or a count of rows meeting a condition over a count of rows
-(`SUM(CASE ...) / COUNT(*)`, `COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1 END) /
-COUNT(*)`), each possibly scaled by a number, cast or rounded. A 0/1 column (one a certified
-calculation compares with 0 or 1) stands for its own indicator, so `SUM(ArrDel15) / COUNT(*)`
-counts `ArrDel15 = 1` over every row; `AVG(ArrDel15)` counts it over the rows where ArrDel15 is
-not null, as a count of a column counts the rows where it is not null. A filter the rate reads
-that a measure's top counts narrows the rows on top and underneath alike, so
+Every rate in the query's select lists and ORDER BYs (see below) is read, outermost select first,
+in the forms a rate is written in: an average of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0
+END)`, `AVG(IF(c, 1, 0))`, `AVG(CAST(c AS INT))`), or a count of rows meeting a condition over a
+count of rows (`SUM(CASE ...) / COUNT(*)`, `COUNT_IF(c) / COUNT(*)`, `COUNT(CASE WHEN c THEN 1
+END) / COUNT(*)`), each possibly scaled by a number, cast or rounded; a denominator guarded as
+`NULLIF(COUNT(*), 0)` is that count, since the rate is the same wherever it is not null. A simple
+CASE compares its operand with the WHEN value: `CASE Cancelled WHEN 1 THEN 1 ELSE 0 END` is the
+indicator of `Cancelled = 1`. A 0/1
+column (one a certified calculation compares with 0 or 1) stands for its own indicator, so
+`SUM(ArrDel15) / COUNT(*)` counts `ArrDel15 = 1` over every row; `AVG(ArrDel15)` counts it over
+the rows where ArrDel15 is not null, as a count of a column counts the rows where it is not null.
+Taken when a condition holds, otherwise null (`CASE WHEN c THEN ArrDel15 END`, `ELSE NULL`,
+`IF(c, ArrDel15)`), its average counts `c AND ArrDel15 = 1` over `c AND NOT ArrDel15 IS NULL`, as
+`AVG(ArrDel15) ... WHERE c` does; its sum, and with `ELSE 0` too, counts `c AND ArrDel15 = 1`; a
+count of `CASE WHEN c THEN x END` counts `c` for a value `x`, and `c AND NOT x IS NULL` for a
+column (`c` alone when one of its ANDed terms compares that column with a value, which leaves its
+nulls out too; the same holds underneath the average). An average of `CASE WHEN c THEN ArrDel15
+ELSE 0 END` is not read as a rate. A column the ledger measures as 1 on every row
+(`Profile.always_one`) stands for the number 1: `SUM(Flights)` and `COUNT(Flights)` count every
+row as `COUNT(*)` does, and `SUM(CASE WHEN c THEN Flights ELSE 0 END)`, `SUM(IF(c, Flights, 0))`,
+their forms that are null otherwise and `COUNT(CASE WHEN c THEN Flights END)` count `c`, so
+`SUM(CASE WHEN c THEN Flights ELSE 0 END) / NULLIF(SUM(Flights), 0)` is a rate. A column is read
+from the FROM or JOIN source its qualifier names, or for an unqualified one, the source that can
+hold it (see `_written`): a column that a subquery or CTE writes as another value (`COUNT(*) AS
+flights`, `AVG(ArrDel15) AS ArrDel15`) is neither a 0/1 column nor 1 on every row, whatever its
+name, while a column of a table joined to one is the table's own. A filter the rate reads that a
+measure's top counts narrows the rows on top and underneath alike, so
 `SUM(ArrDel15) / COUNT(*) ... WHERE Cancelled = 0 AND Diverted = 0` is read as the late share
 below, and the filter is compared as part of the rate. A rate written twice in one select, the
 same terms on top and underneath, is read once. Each rate's condition counted is compared with
 its measure's certified top, term by term; what the rate is taken over (the filters
 of its select and of the subqueries and CTEs that select reads, and a counted denominator) with
 the certified bottom. A difference is flagged, except one the asker's reply backs, which the
-receipt marks as following the asker. A query that names a measure but holds no rate code can
-read is flagged for the reviewer to check by hand.
+receipt marks as following the asker. A HAVING condition is listed as a filter, tagged like a
+WHERE condition; it drops whole groups, not rows inside a rate, so no rate is compared as narrowed
+by it. A query that names a measure but holds no rate code can read is flagged for the reviewer
+to check by hand.
 
 Each rate's measure is the one whose condition counted on top it is, term for term, as written or
 turned around: a late share (`Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 1` over `Cancelled = 0
@@ -45,8 +65,41 @@ Turning a term around takes a column the certified calculation compares with 0 o
 only those two values. The measure the agent names is tried first, then every certified measure.
 When the agent names a measure and no rate counts it either way, the first rate that counts no
 certified measure, or the first rate when each counts one, is compared with the named one and its
-differences flagged; any other rate that counts no certified measure is compared with none. A
-named measure with no rate read still sets which filters are the period.
+differences flagged; any other rate that counts no certified measure is compared with none, and
+its top is flagged as the agent's choice of what it measures. A named measure with no rate read
+still sets which filters are the period.
+
+Every other aggregate in the query's select lists that is not a count of rows (`COUNT(*)`,
+`COUNT(x)`, `COUNT(DISTINCT x)`, `COUNT_IF(c)`, a sum of an indicator) is a figure: an average
+delay, a total, a maximum. No certified measure covers a figure, so each is the agent's choice and
+flagged, and the filters of its select and of the subqueries and CTEs it reads are listed. A
+window function computes no figure of its own when it ranks or looks back (`RANK()`,
+`DENSE_RANK()`, `ROW_NUMBER()`, `NTILE`, `PERCENT_RANK()`, `CUME_DIST()`, `LAG`, `LEAD`,
+`FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`) or counts rows across its window (`COUNT(*) OVER ()`,
+`SUM(COUNT(*)) OVER ()`), and neither does a count in a window's ORDER BY or PARTITION BY; an
+average, total, minimum or maximum over a window is a figure, and so is one a window ranks by or
+looks back at (`RANK() OVER (ORDER BY AVG(DepDelay))`). When the agent names a measure
+and code reads no rate, a ratio of two counts is left to the check by hand flagged for the query,
+since it may be the named measure in a form code cannot read.
+
+A MIN or MAX of a date is a date bound: it reports the range of dates covered and measures
+nothing, so it is no figure. A date is a date column (one the ledger measures as dates, or a
+certified measure's period column), bare or cast, or a column that a subquery or CTE the select
+reads writes as a date or as a date bound, over a window or not (`MIN(FlightDate) AS
+first_date`, then `MIN(first_date) OVER ()`). An expression whose aggregates are all date
+bounds is no figure whatever it wraps them in (`DATEDIFF(MAX(FlightDate), MIN(FlightDate)) +
+1`); one that holds any other aggregate is read as usual (`COUNT(*) / DATEDIFF(MAX(FlightDate),
+MIN(FlightDate))` is a figure). A MIN or MAX of a text column (one the schema stores as STRING)
+labels a group, like the city of an airport grouped by its code, and is no figure either, read
+through subqueries and CTEs the same way. A MIN or MAX of any other value (`MAX(DepDelay)`) is a
+figure. A sum of a column that a subquery or CTE writes as a count is a count of rows, not a
+figure.
+
+An expression in a select's own ORDER BY that holds an aggregate of that select, names no
+select-list alias and repeats no select-list expression (up to rounding, casting and scaling) is
+read like a select-list expression with no alias: a rate when code reads it, a figure when it
+would be one, nothing when it counts rows or is a date bound. A window's ORDER BY is part of its
+select-list expression.
 """
 
 import calendar
@@ -54,7 +107,7 @@ import datetime
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from pydantic import BaseModel, ConfigDict
 from sqlglot import exp
@@ -64,8 +117,18 @@ from answer_lineage.glossary import Glossary, Measure
 
 Tag = Literal["certified", "you said", "you said, not confirmed", "agent's choice"]
 Part = Literal[
-    "rate: on top", "rate: underneath", "period", "filter", "grouping", "join", "counting"
+    "rate: on top",
+    "rate: underneath",
+    "figure",
+    "period",
+    "filter",
+    "grouping",
+    "join",
+    "counting",
 ]
+
+NO_CERTIFIED_MEASURE = "No certified measure covers this; what it measures is the agent's choice."
+"""The flag on each figure and on the top of each rate that no certified measure covers."""
 
 
 class Citation(BaseModel):
@@ -102,22 +165,26 @@ class Assumption(BaseModel):
     """The cited question, for `you said` and `you said, not confirmed`; None on `you said` when
     the asker's own question backs it."""
     flags: tuple[str, ...] = ()
-    """Differences from the certified measure or the cited reply, for the reviewer to judge."""
+    """Differences from the certified measure or the cited reply, and what no certified measure
+    covers, for the reviewer to judge."""
     notes: tuple[str, ...] = ()
     """Differences from the certified measure that the asker's reply backs."""
     rate: int | None = None
     """For the parts "rate: on top" and "rate: underneath", the index of their rate in
     `Comparison.rates`; None for every other part."""
+    column: str | None = None
+    """For the part "figure", its alias in the select list; None for every other part and for a
+    figure with no alias."""
 
 
 class RateCheck(BaseModel):
-    """One rate of the final query's select lists and the certified measure it is compared
-    with."""
+    """One rate of the final query, read in a select list or an ORDER BY, and the certified
+    measure it is compared with."""
 
     model_config = ConfigDict(frozen=True)
 
     column: str | None
-    """The rate's alias in the select list; None when it has none."""
+    """The rate's alias in the select list; None when it has none or is in the ORDER BY."""
     sql: str
     measure: str | None
     """The certified measure the rate counts or, for one rate, the measure the agent named (see
@@ -131,7 +198,8 @@ class Comparison(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     rates: tuple[RateCheck, ...] = ()
-    """Every rate of the final query, in the order of its select lists. An answer line written
+    """Every rate of the final query, in the order of its selects, each select's list first and
+    then its ORDER BY (see `_find_rates`). An answer line written
     before rates were read one by one holds `measure` and `reversed` instead, which this model
     ignores."""
     assumptions: tuple[Assumption, ...]
@@ -176,6 +244,12 @@ def compare(
         if side is not None
         for column in _flag_columns(_terms(exp.condition(side, dialect=DIALECT)))
     }
+    kinds = _Kinds(
+        flags=flag_columns,
+        ones={_bare(column).lower() for column in profile.always_one},
+        dates=date_columns,
+        texts=_text_columns(schema),
+    )
     flag_words = {
         column: tuple(
             sorted(
@@ -193,7 +267,12 @@ def compare(
     flags: list[str] = []
     assumptions: list[Assumption] = []
 
-    rates = _find_rates(tree, flag_columns)
+    rates = _find_rates(tree, kinds)
+    figures = _find_figures(tree, kinds)
+    if named is not None and not rates:
+        # A ratio of counts code cannot read may be the named measure: the query's flag below
+        # asks for that check by hand.
+        figures = [f for f in figures if not _ratio_of_counts(_unwrap(f.expression), kinds)]
     picks = _picked(rates, named, glossary.measures)
     measures: list[Measure] = []
     for pick in picks:
@@ -201,7 +280,10 @@ def compare(
             measures.append(pick.measure)
     chains = [_reading_chain(rate.select) for rate in rates]
     selects: list[exp.Select] = []
-    for chain in chains or [_reading_chain(_outer_select(tree))]:
+    for chain in [
+        *(chains or [_reading_chain(_outer_select(tree))]),
+        *(_reading_chain(figure.select) for figure in figures),
+    ]:
         selects += [select for select in chain if all(select is not s for s in selects)]
 
     if named is not None and not rates:
@@ -211,12 +293,24 @@ def compare(
         )
     for index, (rate, pick) in enumerate(zip(rates, picks, strict=True)):
         if pick.measure is None:
-            parts = [reader.assumption("rate: on top", rate.top)]
+            top = reader.assumption("rate: on top", rate.top)
+            parts = [top.model_copy(update={"flags": (*top.flags, NO_CERTIFIED_MEASURE)})]
             if rate.bottom is not None:
                 parts.append(reader.assumption("rate: underneath", rate.bottom))
         else:
             parts = _measure_parts(pick, rate, reader)
         assumptions += [part.model_copy(update={"rate": index}) for part in parts]
+    for figure in figures:
+        assumptions.append(
+            Assumption(
+                part="figure",
+                sql=_text(figure.expression),
+                columns=_columns(figure.expression),
+                tag="agent's choice",
+                flags=(NO_CERTIFIED_MEASURE,),
+                column=figure.column,
+            )
+        )
     for measure in measures:
         tables = {
             table.name.lower()
@@ -241,7 +335,7 @@ def compare(
             for measure in periods
             for name in (measure.calculation.period, *measure.calculation.period_parts)
         }
-        for term in _where_terms(select):
+        for term in _terms_of(select, "where"):
             unfolded = [
                 index for index in reading if all(term is not t for t in picks[index].folded)
             ]
@@ -271,6 +365,9 @@ def compare(
                         }
                     )
             assumptions.append(assumption)
+        # HAVING drops whole groups, not rows inside a rate, so it narrows no rate underneath.
+        for term in _terms_of(select, "having"):
+            assumptions.append(reader.assumption("filter", term))
 
     for select in selects:
         group = select.args.get("group")
@@ -314,6 +411,32 @@ def compare(
 
 
 @dataclass(frozen=True)
+class _Kinds:
+    """What the certified measures and the ledger say about columns, each by its bare, lowercased
+    name."""
+
+    flags: set[str]
+    """The 0/1 columns: those a certified calculation compares with 0 or 1."""
+    ones: set[str]
+    """The columns that hold 1 on every row (`Profile.always_one`): each stands for the number 1,
+    so its sum counts rows."""
+    dates: set[str]
+    """The date columns: those the ledger measures as dates and every certified measure's period
+    columns."""
+    texts: set[str]
+    """The text columns: those the schema stores as STRING in every table that holds them."""
+
+
+def _text_columns(schema: Schema) -> set[str]:
+    """The bare, lowercased names of the columns stored as STRING in every table holding one."""
+    types: dict[str, set[str]] = {}
+    for columns in schema.tables.values():
+        for column, kind in columns.items():
+            types.setdefault(column.lower(), set()).add(kind.upper())
+    return {column for column, kinds in types.items() if kinds == {"STRING"}}
+
+
+@dataclass(frozen=True)
 class _Rate:
     select: exp.Select
     column: str | None
@@ -324,16 +447,15 @@ class _Rate:
     """The condition the denominator counts; None when it counts every row."""
 
 
-def _find_rates(tree: exp.Query, flags: set[str]) -> list[_Rate]:
-    """Every rate in a select list, outermost select first; a rate with the same terms on top and
-    underneath as an earlier one of the same select is left out. One in another select is kept:
-    that select's filters narrow it. `flags` are the 0/1 columns, whose sum counts the rows where
-    they are 1."""
+def _find_rates(tree: exp.Query, kinds: _Kinds) -> list[_Rate]:
+    """Every rate in a select list or ORDER BY (see `_read_expressions`), outermost select first;
+    a rate with the same terms on top and underneath as an earlier one of the same select is left
+    out. One in another select is kept: that select's filters narrow it."""
     rates: list[_Rate] = []
     for select in tree.find_all(exp.Select):
         seen: set[tuple[frozenset[str], frozenset[str] | None]] = set()
-        for expression in select.expressions:
-            rate = _rate(_unwrap(expression), flags)
+        for expression in _read_expressions(select):
+            rate = _rate(_unwrap(expression), kinds)
             if rate is None:
                 continue
             top, bottom = rate
@@ -356,6 +478,242 @@ def _find_rates(tree: exp.Query, flags: set[str]) -> list[_Rate]:
     return rates
 
 
+def _read_expressions(select: exp.Select) -> list[exp.Expr]:
+    """The expressions of a select that rates and figures are read in: its select list, then each
+    expression of its own ORDER BY that holds an aggregate of the select and does not repeat a
+    select-list expression (up to what `_unwrap` strips, from the expression and from each side
+    of a division in it: `SUM(a) / COUNT(*)` repeats `ROUND(100.0 * SUM(a) / COUNT(*), 1)`). An
+    ORDER BY naming a select-list alias holds no aggregate; a window's ORDER BY is part of its
+    select-list expression."""
+    order = select.args.get("order")
+    if order is None:
+        return list(select.expressions)
+    listed = {_key(_scaled_out(expression)) for expression in select.expressions}
+    ordered = [
+        ordering.this
+        for ordering in order.expressions
+        if any(node.find_ancestor(exp.Select) is select for node in ordering.find_all(exp.AggFunc))
+        and _key(_scaled_out(ordering.this)) not in listed
+    ]
+    return [*select.expressions, *ordered]
+
+
+def _scaled_out(expression: exp.Expr) -> exp.Expr:
+    """An expression with what `_unwrap` strips taken off it and off each side of a division in
+    it, as a copy; a side that is itself an operation keeps its parentheses."""
+    expression = _unwrap(expression)
+    if not isinstance(expression, exp.Div):
+        return expression
+    sides = [_scaled_out(side) for side in (expression.left, expression.right)]
+    left, right = (
+        exp.Paren(this=side.copy()) if isinstance(side, exp.Binary) else side.copy()
+        for side in sides
+    )
+    return exp.Div(this=left, expression=right)
+
+
+@dataclass(frozen=True)
+class _Figure:
+    select: exp.Select
+    column: str | None
+    """The figure's alias in the select list; None when it has none or is in the ORDER BY."""
+    expression: exp.Expr
+    """The figure as written, without its alias."""
+
+
+def _find_figures(tree: exp.Query, kinds: _Kinds) -> list[_Figure]:
+    """Every figure in a select list or ORDER BY (see `_read_expressions`), outermost select
+    first: an expression that holds an aggregate computing a figure of the select's rows (see
+    `_computes_figure`), is not read as a rate and is not a count of rows. An aggregate inside a
+    subquery of the expression is that subquery's select's own."""
+    figures: list[_Figure] = []
+    for select in tree.find_all(exp.Select):
+        for expression in _read_expressions(select):
+            aggregates = any(
+                node.find_ancestor(exp.Select) is select and _computes_figure(node, select, kinds)
+                for node in expression.find_all(exp.AggFunc)
+            )
+            unwrapped = _unwrap(expression)
+            if not aggregates or _rate(unwrapped, kinds) is not None or _is_count(unwrapped, kinds):
+                continue
+            figures.append(
+                _Figure(
+                    select=select, column=expression.alias or None, expression=expression.unalias()
+                )
+            )
+    return figures
+
+
+_RANKS_OR_LOOKS_BACK = (
+    exp.Rank,
+    exp.DenseRank,
+    exp.RowNumber,
+    exp.Ntile,
+    exp.PercentRank,
+    exp.CumeDist,
+    exp.Lag,
+    exp.Lead,
+    exp.FirstValue,
+    exp.LastValue,
+    exp.NthValue,
+)
+
+
+def _computes_figure(node: exp.AggFunc, select: exp.Select, kinds: _Kinds) -> bool:
+    """Whether an aggregate of `select` computes a figure: not when it is a bound of a date or a
+    text (see `_is_bound`) or ranks or looks back, and not when it is a count of rows within a
+    window (the window's function, inside its function, or in its ORDER BY or PARTITION BY). An
+    average or total a window ranks by or looks back at computes one."""
+    if isinstance(node, _RANKS_OR_LOOKS_BACK):
+        return False
+    if isinstance(node, exp.Min | exp.Max) and _is_bound(node.this, kinds):
+        return False
+    windowed = False
+    child: exp.Expr = node
+    current = node.parent
+    while current is not None and current is not select:
+        if isinstance(current, exp.Window):
+            if child is current.this and _is_count(current.this, kinds):
+                return False
+            windowed = True
+        child, current = current, current.parent
+    return not (windowed and _is_count(node, kinds))
+
+
+def _is_bound(expression: exp.Expr, kinds: _Kinds) -> bool:
+    """Whether the least or greatest of a value measures nothing: a date's reports the range of
+    dates covered, and a text's labels a group (the city of an airport grouped by its code)."""
+    return _is_of(expression, kinds.dates) or _is_of(expression, kinds.texts)
+
+
+def _is_of(expression: exp.Expr, names: set[str]) -> bool:
+    """Whether a value is one of the columns `names`, bare or cast, or a column that a subquery
+    or CTE its select reads writes as one of them or as the least or greatest of one, over a
+    window or not (`MIN(FlightDate) AS first_date`, `MAX(FlightDate) OVER () AS last_date`)."""
+    expression = _unwrap(expression)
+    if isinstance(expression, exp.Window):
+        expression = expression.this
+    if isinstance(expression, exp.Min | exp.Max):
+        return _is_of(expression.this, names)
+    if not isinstance(expression, exp.Column):
+        return False
+    written = _written(expression)
+    if written is expression:
+        return expression.name.lower() in names
+    return written is not None and _is_of(written, names)
+
+
+def _written(column: exp.Column) -> exp.Expr | None:
+    """What a column stands for: the column itself when it is read from a table, or the
+    expression that the subquery or CTE it is read from writes under its name, followed down
+    through the columns it passes on (`*`).
+
+    The source is the FROM or JOIN source its qualifier names. An unqualified column is read from
+    every source that can hold it: a table, a subquery or CTE that writes its name, or one that
+    passes on every column of a source holding it. Those that stand for the table column agree;
+    one source writing another value under the name is read as that value. None when no source
+    can be told apart: the qualifier names none or a source that does not hold the name, two
+    sources write the name as other values, or a source is neither a table nor a select (a set
+    operation, VALUES)."""
+    select = column.find_ancestor(exp.Select)
+    if select is None:
+        return column
+    return _read_from(select, column, column.table.lower())
+
+
+def _read_from(select: exp.Select, column: exp.Column, qualifier: str) -> exp.Expr | None:
+    """What `column` stands for when `select` reads it by `qualifier`, empty when unqualified
+    (see `_written`)."""
+    name = column.name.lower()
+    sources = [source for alias, source in _sources(select) if not qualifier or alias == qualifier]
+    found: list[exp.Expr | None] = []
+    for source in sources:
+        if source is None:
+            found.append(column)
+            continue
+        if not isinstance(source, exp.Select):
+            return None
+        written = next((e for e in source.expressions if e.alias_or_name.lower() == name), None)
+        if written is not None:
+            written = written.unalias()
+            found.append(_written(written) if isinstance(written, exp.Column) else written)
+        elif any(isinstance(e, exp.Star) for e in source.expressions):
+            passed = _read_from(source, column, "")
+            # Unqualified, a source whose `*` passes on no column of this name does not hold it.
+            if passed is not None or qualifier:
+                found.append(passed)
+        elif qualifier:
+            return None
+    others = [value for value in found if value is not column]
+    if not others:
+        return column if found else None
+    return others[0] if len(others) == 1 else None
+
+
+def _sources(select: exp.Select) -> list[tuple[str, exp.Expr | None]]:
+    """A select's FROM and JOIN sources, each by the lowercased name its columns are qualified
+    with: None for a table, the select of a subquery or CTE, or the source itself when it is
+    neither (a set operation, VALUES)."""
+    ctes = {cte.alias_or_name.lower(): cte.this for cte in select.root().find_all(exp.CTE)}
+    from_ = select.args.get("from_") or select.args.get("from")
+    nodes = [] if from_ is None else [from_.this]
+    nodes += [join.this for join in select.args.get("joins") or []]
+    sources: list[tuple[str, exp.Expr | None]] = []
+    for node in nodes:
+        alias = node.alias_or_name.lower()
+        if isinstance(node, exp.Table):
+            sources.append((alias, ctes.get(node.name.lower())))
+        elif isinstance(node, exp.Subquery):
+            sources.append((alias, node.this))
+        else:
+            sources.append((alias, node))
+    return sources
+
+
+def _is_column_of(expression: exp.Expr, names: set[str]) -> TypeGuard[exp.Column]:
+    """Whether a value is a table column named in `names`, read under its own name: no subquery
+    or CTE its select reads writes another value under that name."""
+    if not isinstance(expression, exp.Column) or expression.name.lower() not in names:
+        return False
+    written = _written(expression)
+    return isinstance(written, exp.Column) and written.name.lower() == expression.name.lower()
+
+
+def _is_count(expression: exp.Expr, kinds: _Kinds) -> bool:
+    """Whether an expression counts rows: `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`,
+    `COUNT_IF(c)`, a sum of an indicator or of a column that holds 1 on every row, a sum of
+    counts, or a column that a subquery or CTE its select reads writes as a count."""
+    if isinstance(expression, exp.Column):
+        written = _written(expression)
+        return (
+            written is not None and written is not expression and _is_count(_unwrap(written), kinds)
+        )
+    if (
+        isinstance(expression, exp.Count | exp.CountIf)
+        or _counts_every_row(expression, kinds)
+        or _counted(expression, kinds) is not None
+    ):
+        return True
+    return isinstance(expression, exp.Sum) and _is_count(_unwrap(expression.this), kinds)
+
+
+def _ratio_of_counts(expression: exp.Expr, kinds: _Kinds) -> bool:
+    return (
+        isinstance(expression, exp.Div)
+        and _is_count(_unwrap(expression.left), kinds)
+        and _is_count(_denominator(expression), kinds)
+    )
+
+
+def _denominator(division: exp.Div) -> exp.Expr:
+    """A division's denominator, unwrapped; `NULLIF(n, 0)` is `n`, since dividing by it gives
+    the same value wherever it is not null."""
+    denominator = _unwrap(division.right)
+    if isinstance(denominator, exp.Nullif) and _is_number(denominator.expression, 0):
+        return _unwrap(denominator.this)
+    return denominator
+
+
 def _unwrap(expression: exp.Expr) -> exp.Expr:
     """Strip an alias, parentheses, a cast, a ROUND and a scaling by a number."""
     while True:
@@ -369,68 +727,162 @@ def _unwrap(expression: exp.Expr) -> exp.Expr:
             return expression
 
 
-def _rate(expression: exp.Expr, flags: set[str]) -> tuple[exp.Expr, exp.Expr | None] | None:
+def _rate(expression: exp.Expr, kinds: _Kinds) -> tuple[exp.Expr, exp.Expr | None] | None:
     if isinstance(expression, exp.Avg):
         inner = _unwrap(expression.this)
-        top = _indicator(inner, flags)
+        flagged = _flag_when(inner, kinds, zero_otherwise=False)
+        if flagged is not None:
+            # Averages the 0/1 column over the rows meeting the condition where it is not null.
+            condition, column = flagged
+            return (
+                exp.and_(*_terms(condition), _equals_one(column)),
+                _where_not_null(condition, column),
+            )
+        top = _indicator(inner, kinds)
         if top is None:
             return None
         # AVG of a column leaves out the rows where it is null; of a CASE, it leaves none out.
         return top, (_not_null(inner) if isinstance(inner, exp.Column) else None)
     if isinstance(expression, exp.Div):
-        top = _counted(_unwrap(expression.left), flags)
+        top = _counted(_unwrap(expression.left), kinds)
         if top is None:
             return None
-        denominator = _unwrap(expression.right)
-        if _counts_every_row(denominator):
+        denominator = _denominator(expression)
+        if _counts_every_row(denominator, kinds):
             return top, None
-        bottom = _counted(denominator, flags)
+        bottom = _counted(denominator, kinds)
         return None if bottom is None else (top, bottom)
     return None
 
 
-def _indicator(expression: exp.Expr, flags: set[str]) -> exp.Expr | None:
-    """The condition of a 1-when-true, 0-otherwise expression; a 0/1 column is `column = 1`."""
-    if isinstance(expression, exp.Column) and expression.name.lower() in flags:
-        return exp.EQ(this=expression.copy(), expression=exp.Literal.number(1))
-    if isinstance(expression, exp.Case) and len(expression.args.get("ifs") or []) == 1:
-        branch = expression.args["ifs"][0]
-        if _is_number(branch.args.get("true"), 1) and _is_number(expression.args.get("default"), 0):
-            return branch.this
-    if isinstance(expression, exp.If) and _is_number(expression.args.get("true"), 1):
-        if _is_number(expression.args.get("false"), 0):
-            return expression.this
+def _indicator(expression: exp.Expr, kinds: _Kinds) -> exp.Expr | None:
+    """The condition of a 1-when-true, 0-otherwise expression; a 0/1 column is `column = 1`. A
+    column that holds 1 on every row stands for the 1."""
+    if _is_column_of(expression, kinds.flags):
+        return _equals_one(expression)
+    branch = _branch(expression)
+    if branch is not None and _is_one(branch[1], kinds) and _is_number(branch[2], 0):
+        return branch[0]
     if isinstance(expression, exp.Predicate | exp.Connector | exp.Not):
         return expression
     return None
 
 
-def _counted(expression: exp.Expr, flags: set[str]) -> exp.Expr | None:
+def _counted(expression: exp.Expr, kinds: _Kinds) -> exp.Expr | None:
     """The condition a count of matching rows counts; a count of a column counts the rows where
-    it is not null."""
+    it is not null (every row, for a column that holds 1 on every row), and a sum of a 0/1 column
+    when a condition holds counts the rows meeting it where the column is 1."""
     if isinstance(expression, exp.Sum):
-        return _indicator(_unwrap(expression.this), flags)
+        inner = _unwrap(expression.this)
+        flagged = _flag_when(inner, kinds, zero_otherwise=True)
+        if flagged is not None:
+            condition, column = flagged
+            return exp.and_(*_terms(condition), _equals_one(column))
+        branch = _branch(inner)
+        if branch is not None and _is_one(branch[1], kinds) and _is_null(branch[2]):
+            return branch[0]
+        return _indicator(inner, kinds)
     if isinstance(expression, exp.CountIf):
         return expression.this
     if isinstance(expression, exp.Count):
         inner = _unwrap(expression.this)
-        if isinstance(inner, exp.Case) and len(inner.args.get("ifs") or []) == 1:
-            if inner.args.get("default") is None:
-                return inner.args["ifs"][0].this
-        if isinstance(inner, exp.Column):
+        branch = _branch(inner)
+        if branch is not None and _is_null(branch[2]):
+            # Counts the rows meeting the condition where the value is not null.
+            condition, value = branch[0], _unwrap(branch[1])
+            if isinstance(value, exp.Column) and not _is_one(value, kinds):
+                return _where_not_null(condition, value)
+            return None if isinstance(value, exp.Null) else condition
+        if isinstance(inner, exp.Column) and not _is_one(inner, kinds):
             return _not_null(inner)
     return None
+
+
+def _branch(expression: exp.Expr) -> tuple[exp.Expr, exp.Expr, exp.Expr | None] | None:
+    """The condition, the value when it holds and the value otherwise (None when not written) of
+    a CASE with one WHEN, or of an IF; None for anything else. A simple CASE's condition is its
+    operand equal to the WHEN value (`CASE Cancelled WHEN 1 ...` is `Cancelled = 1`)."""
+    if isinstance(expression, exp.Case) and len(expression.args.get("ifs") or []) == 1:
+        branch = expression.args["ifs"][0]
+        condition = branch.this
+        if expression.this is not None:
+            condition = exp.EQ(this=expression.this.copy(), expression=condition.copy())
+        return condition, branch.args["true"], expression.args.get("default")
+    if isinstance(expression, exp.If):
+        return expression.args["this"], expression.args["true"], expression.args.get("false")
+    return None
+
+
+def _flag_when(
+    expression: exp.Expr, kinds: _Kinds, zero_otherwise: bool
+) -> tuple[exp.Expr, exp.Column] | None:
+    """The condition and the 0/1 column of `CASE WHEN c THEN f END` or `IF(c, f)`, otherwise
+    null, and otherwise 0 too when `zero_otherwise`; None for anything else."""
+    branch = _branch(expression)
+    if branch is None:
+        return None
+    condition, value, otherwise = branch
+    value = _unwrap(value)
+    if not isinstance(value, exp.Column) or not _is_column_of(value, kinds.flags):
+        return None
+    if _is_null(otherwise) or (zero_otherwise and _is_number(otherwise, 0)):
+        return condition, value
+    return None
+
+
+def _is_null(expression: exp.Expr | None) -> bool:
+    """Whether a CASE or IF's value otherwise is null: not written, or NULL."""
+    return expression is None or isinstance(expression, exp.Null)
+
+
+def _equals_one(column: exp.Column) -> exp.Expr:
+    return exp.EQ(this=column.copy(), expression=exp.Literal.number(1))
 
 
 def _not_null(column: exp.Column) -> exp.Expr:
     return exp.Not(this=exp.Is(this=column.copy(), expression=exp.Null()))
 
 
-def _counts_every_row(expression: exp.Expr) -> bool:
+def _where_not_null(condition: exp.Expr, column: exp.Column) -> exp.Expr:
+    """`condition AND NOT column IS NULL`; the condition alone when one of its ANDed terms
+    compares the column with a value, which leaves the column's nulls out already."""
+    terms = _terms(condition)
+    if any(_compares_with_value(term, column) for term in terms):
+        return exp.and_(*terms)
+    return exp.and_(*terms, _not_null(column))
+
+
+def _compares_with_value(term: exp.Expr, column: exp.Column) -> bool:
+    """Whether a term compares the column itself with a value: `=`, `<>`, `<`, `<=`, `>`, `>=`,
+    IN or BETWEEN."""
+    key = _key(column)
+    if isinstance(term, exp.In | exp.Between):
+        return isinstance(term.this, exp.Column) and _key(term.this) == key
+    if isinstance(term, exp.EQ | exp.NEQ | exp.LT | exp.LTE | exp.GT | exp.GTE):
+        sides = (term.this, term.expression)
+        return any(
+            isinstance(side, exp.Column) and _key(side) == key and _literal(other) is not None
+            for side, other in (sides, sides[::-1])
+        )
+    return False
+
+
+def _counts_every_row(expression: exp.Expr, kinds: _Kinds) -> bool:
+    """`COUNT(*)`, `COUNT(1)`, `SUM(1)`, or the count or sum of a column that holds 1 on every
+    row."""
     if isinstance(expression, exp.Count):
         inner = expression.this
-        return isinstance(inner, exp.Star) or _is_number(inner, 1)
-    return isinstance(expression, exp.Sum) and _is_number(expression.this, 1)
+        return isinstance(inner, exp.Star) or _is_one(inner, kinds)
+    return isinstance(expression, exp.Sum) and _is_one(expression.this, kinds)
+
+
+def _is_one(expression: exp.Expr | None, kinds: _Kinds) -> bool:
+    """The number 1, or a column that holds 1 on every row, bare or cast."""
+    if _is_number(expression, 1):
+        return True
+    while isinstance(expression, exp.Paren | exp.Cast | exp.TryCast):
+        expression = expression.this
+    return expression is not None and _is_column_of(expression, kinds.ones)
 
 
 def _is_number(expression: exp.Expr | None, value: int) -> bool:
@@ -474,7 +926,7 @@ def _matched(measures: Sequence[Measure], rate: _Rate) -> _Pick | None:
     """The first of `measures` whose top is the rate's, term for term; else the first whose top is
     the rate's turned around; None when there is none. The filters the rate reads that a
     measure's top counts are taken as part of the rate, on top and underneath."""
-    where = [term for select in _reading_chain(rate.select) for term in _where_terms(select)]
+    where = [term for select in _reading_chain(rate.select) for term in _terms_of(select, "where")]
     candidates: list[
         tuple[Measure, list[exp.Expr], list[exp.Expr], list[exp.Expr], tuple[exp.Expr, ...]]
     ] = []
@@ -657,9 +1109,10 @@ def _tables(select: exp.Select) -> list[exp.Table]:
     return tables
 
 
-def _where_terms(select: exp.Select) -> list[exp.Expr]:
-    where = select.args.get("where")
-    return [] if where is None else _terms(where.this)
+def _terms_of(select: exp.Select, clause: Literal["where", "having"]) -> list[exp.Expr]:
+    """The top-level AND terms of a select's WHERE or HAVING; none when it has none."""
+    condition = select.args.get(clause)
+    return [] if condition is None else _terms(condition.this)
 
 
 def _terms(condition: exp.Expr) -> list[exp.Expr]:

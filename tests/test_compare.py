@@ -1,3 +1,5 @@
+import dataclasses
+import json
 from pathlib import Path
 
 import pytest
@@ -316,7 +318,17 @@ LATE_SHARE = (
         ),
         ("AVG(CASE WHEN Cancelled = 0 THEN 1 ELSE 0 END)", "Cancellation rate", True, None),
         ("COUNT_IF(NOT Cancelled = 1) / COUNT(*)", "Cancellation rate", True, None),
+        # Counting the column only where the condition pins it to a value counts no fewer rows.
+        (
+            "COUNT(CASE WHEN Cancelled = 1 THEN Cancelled END) / COUNT(*)",
+            "Cancellation rate",
+            False,
+            None,
+        ),
         (ON_TIME, "On-time rate", False, None),
+        # A simple CASE compares its operand with each WHEN value (#5).
+        ("AVG(CASE Cancelled WHEN 1 THEN 1 ELSE 0 END)", "Cancellation rate", False, None),
+        ("SUM(CASE Cancelled WHEN 1 THEN 1 END) / COUNT(*)", "Cancellation rate", False, None),
         # Neither the rate nor its reverse counts what a certified measure counts.
         ("AVG(CASE WHEN Diverted = 1 THEN 1 ELSE 0 END)", None, False, None),
         ("AVG(CASE WHEN ArrDel15 = 1 THEN 1 ELSE 0 END)", None, False, None),
@@ -441,7 +453,100 @@ def test_a_flag_share_that_is_no_certified_measure_is_read_and_compared_with_non
     assert parts.get("rate: underneath") == bottom
 
 
-def test_a_rate_besides_the_named_measure_that_counts_no_certified_one_is_not_compared() -> None:
+NO_CERTIFIED_MEASURE = "No certified measure covers this; what it measures is the agent's choice."
+COMPLETED_ONLY = "CASE WHEN Cancelled = 0 AND Diverted = 0 THEN"
+# Run 20261215T180126Z-ui.ba37c1f37152's final query: the answer ranked the airlines by
+# avg_dep_delay and cited pct_late_arr, and code read only pct_cancelled.
+WORST_DELAYS = (
+    "SELECT Marketing_Airline_Network AS airline, COUNT(*) AS flights,"
+    f" ROUND(AVG({COMPLETED_ONLY} DepDelay END), 1) AS avg_dep_delay,"
+    f" ROUND(AVG({COMPLETED_ONLY} ArrDelay END), 1) AS avg_arr_delay,"
+    f" ROUND(100 * AVG({COMPLETED_ONLY} ArrDel15 END), 1) AS pct_late_arr,"
+    f" ROUND(100 * AVG({COMPLETED_ONLY} DepDel15 END), 1) AS pct_late_dep,"
+    " ROUND(100 * AVG(Cancelled), 1) AS pct_cancelled"
+    " FROM flights"
+    " WHERE OriginCityMarketID = '30977' AND FlightDate BETWEEN '2025-12-01' AND '2026-02-28'"
+    " GROUP BY Marketing_Airline_Network"
+    " ORDER BY avg_dep_delay DESC"
+)
+
+
+def test_every_figure_no_certified_measure_covers_is_the_agent_s_choice_and_flagged() -> None:
+    comparison = compared(
+        WORST_DELAYS,
+        measure=None,
+        citations=(),
+        answered=(),
+        question="Which airline had the worst delays out of Chicago last winter?",
+    )
+
+    assert [(r.column, r.measure, r.reversed) for r in comparison.rates] == [
+        ("pct_late_arr", None, False),
+        ("pct_cancelled", "Cancellation rate", False),
+    ]
+    late = {a.part: a for a in comparison.assumptions if a.rate == 0}
+    assert (late["rate: on top"].sql, late["rate: on top"].flags) == (
+        "Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 1",
+        (NO_CERTIFIED_MEASURE,),
+    )
+    assert (late["rate: underneath"].sql, late["rate: underneath"].flags) == (
+        "Cancelled = 0 AND Diverted = 0 AND NOT ArrDel15 IS NULL",
+        (),
+    )
+    figures = [(a.column, a.tag, a.flags) for a in comparison.assumptions if a.part == "figure"]
+    assert figures == [
+        (column, "agent's choice", (NO_CERTIFIED_MEASURE,))
+        for column in ("avg_dep_delay", "avg_arr_delay", "pct_late_dep")
+    ]
+    # Three figures, the uncertified rate's top, pct_cancelled's underneath and the city filter.
+    assert comparison.flag_count == 6
+    assert sum(a.tag == "agent's choice" for a in comparison.assumptions) == 9
+
+
+LATE_COMPLETED = f"{COMPLETED} AND ArrDel15 = 1"
+COMPLETED_REPORTED = f"{COMPLETED} AND NOT ArrDel15 IS NULL"
+
+
+@pytest.mark.parametrize(
+    ("written", "top", "underneath"),
+    [
+        (
+            f"AVG(CASE WHEN {COMPLETED} THEN ArrDel15 ELSE NULL END)",
+            LATE_COMPLETED,
+            COMPLETED_REPORTED,
+        ),
+        (f"AVG(IF({COMPLETED}, ArrDel15))", LATE_COMPLETED, COMPLETED_REPORTED),
+        (f"AVG(IF({COMPLETED}, ArrDel15, NULL))", LATE_COMPLETED, COMPLETED_REPORTED),
+        (f"SUM(CASE WHEN {COMPLETED} THEN ArrDel15 END) / COUNT(*)", LATE_COMPLETED, None),
+        (f"SUM(CASE WHEN {COMPLETED} THEN ArrDel15 ELSE 0 END) / COUNT(*)", LATE_COMPLETED, None),
+        (f"SUM(IF({COMPLETED}, ArrDel15, 0)) / COUNT(*)", LATE_COMPLETED, None),
+        (f"COUNT(CASE WHEN {COMPLETED} THEN ArrDel15 END) / COUNT(*)", COMPLETED_REPORTED, None),
+        # Averaged over every row with 0 for the rest: no exact rate, so a figure.
+        (f"AVG(CASE WHEN {COMPLETED} THEN ArrDel15 ELSE 0 END)", None, None),
+    ],
+)
+def test_a_flag_column_taken_when_a_condition_holds_is_read_as_the_rows_it_counts(
+    written: str, top: str | None, underneath: str | None
+) -> None:
+    sql = f"SELECT {written} AS late FROM flights WHERE Origin = 'DEN'"
+
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    parts = {a.part: (a.sql, a.flags) for a in comparison.assumptions if a.rate == 0}
+    figures = [(a.column, a.flags) for a in comparison.assumptions if a.part == "figure"]
+    if top is None:
+        assert (comparison.rates, parts) == ((), {})
+        assert figures == [("late", (NO_CERTIFIED_MEASURE,))]
+    else:
+        assert [(r.column, r.measure) for r in comparison.rates] == [("late", None)]
+        assert parts["rate: on top"] == (top, (NO_CERTIFIED_MEASURE,))
+        assert parts.get("rate: underneath") == (None if underneath is None else (underneath, ()))
+        assert figures == []
+
+
+def test_a_rate_besides_the_named_measure_that_counts_no_certified_one_is_flagged_uncovered() -> (
+    None
+):
     diverted = "AVG(CASE WHEN Diverted = 1 THEN 1 ELSE 0 END)"
     sql = f"SELECT {ON_TIME} AS on_time, {diverted} AS diverted FROM flights WHERE {IN_SUMMER}"
 
@@ -452,8 +557,12 @@ def test_a_rate_besides_the_named_measure_that_counts_no_certified_one_is_not_co
         ("diverted", None, False),
     ]
     extra = next(a for a in comparison.assumptions if a.rate == 1)
-    assert (extra.part, extra.tag, extra.flags) == ("rate: on top", "agent's choice", ())
-    assert comparison.flag_count == 0
+    assert (extra.part, extra.tag, extra.flags) == (
+        "rate: on top",
+        "agent's choice",
+        (NO_CERTIFIED_MEASURE,),
+    )
+    assert comparison.flag_count == 1
 
 
 @pytest.mark.parametrize(
@@ -500,9 +609,359 @@ def test_a_named_measure_no_rate_counts_is_compared_with_the_first_rate() -> Non
 
 
 def test_a_named_measure_code_cannot_read_is_flagged_for_a_check_by_hand() -> None:
-    sql = f"SELECT COUNT(*) FROM flights WHERE {IN_SUMMER}"
+    # The ratio of counts code cannot read is left to that check, not called a figure no
+    # certified measure covers.
+    sql = (
+        "SELECT COUNT(*) AS flights,"
+        " COUNT_IF(ArrDel15 = 0) / COUNT(DISTINCT FlightDate) AS share"
+        f" FROM flights WHERE {IN_SUMMER}"
+    )
 
-    assert compared(sql).flags == (
+    comparison = compared(sql)
+
+    assert comparison.flags == (
         "The agent names On-time rate, but code could not read a rate in the query's select "
         "list; check by hand that it computes the stored calculation.",
     )
+    assert [a for a in comparison.assumptions if a.part == "figure"] == []
+
+
+def test_a_rate_over_a_count_guarded_by_nullif_is_read() -> None:
+    # Stored final of 2026-12-09: x / NULLIF(COUNT(*), 0) is x / COUNT(*) wherever it is not null.
+    sql = (
+        "SELECT COUNT(*) AS scheduled_flights,"
+        " COUNT_IF(ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0) AS on_time_flights,"
+        " ROUND(100.0 * COUNT_IF(ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0)"
+        " / NULLIF(COUNT(*), 0), 2) AS on_time_pct"
+        " FROM flights WHERE FlightDate >= DATE '2026-06-01' AND FlightDate < DATE '2026-09-01'"
+    )
+
+    comparison = compared(sql, citations=(), answered=())
+
+    assert [(r.column, r.measure, r.reversed) for r in comparison.rates] == [
+        ("on_time_pct", "On-time rate", False)
+    ]
+    assert tags(comparison)[0] == ("rate: on top", "certified")
+    assert [a for a in comparison.assumptions if a.part == "figure"] == []
+    assert comparison.flags == ()
+
+
+# Stored finals of 2026-12-09 that rank, look back or count across a window.
+RANKED = (
+    "WITH airline_rates AS (SELECT Operating_Airline AS airline_code,"
+    " COUNT(*) AS scheduled_flights,"
+    " COUNT_IF(ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0) AS on_time_flights,"
+    " COUNT_IF(ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0) * 1.0 / COUNT(*) AS on_time_rate,"
+    " MIN(FlightDate) AS first_flight_date, MAX(FlightDate) AS last_flight_date"
+    " FROM flights GROUP BY Operating_Airline),"
+    " ranked AS (SELECT *, DENSE_RANK() OVER (ORDER BY on_time_rate) AS rate_rank,"
+    " COUNT(*) OVER () AS airlines_compared, MIN(first_flight_date) OVER () AS data_start,"
+    " MAX(last_flight_date) OVER () AS data_end FROM airline_rates)"
+    " SELECT airline_code, scheduled_flights, on_time_flights, on_time_rate, airlines_compared,"
+    " data_start, data_end FROM ranked WHERE rate_rank = 1 ORDER BY airline_code"
+)
+YEAR_OVER_YEAR = (
+    "WITH annual_rates AS (SELECT Year AS flight_year, COUNT(*) AS scheduled_flights,"
+    " 100.0 * COUNT_IF(ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0) / COUNT(*) AS on_time_pct"
+    " FROM flights WHERE Operating_Airline = 'DL' GROUP BY Year)"
+    " SELECT flight_year, scheduled_flights, ROUND(on_time_pct, 2) AS on_time_rate_pct,"
+    " ROUND(on_time_pct - LAG(on_time_pct) OVER (ORDER BY flight_year), 2) AS yoy_change_pp"
+    " FROM annual_rates ORDER BY flight_year"
+)
+SHARE_OF_TOTAL = (
+    "SELECT COALESCE(c.description, 'Unknown reason') AS cancellation_reason,"
+    " COUNT(*) AS cancellations, SUM(COUNT(*)) OVER () AS total_cancellations"
+    " FROM flights AS f LEFT JOIN cancellation_codes AS c ON f.CancellationCode = c.code"
+    " WHERE f.Year = 2025 AND f.Cancelled = 1"
+    " GROUP BY COALESCE(c.description, 'Unknown reason')"
+)
+
+
+@pytest.mark.parametrize(
+    ("sql", "figures"),
+    [
+        # Its dates are the range covered: date bounds, over a window of the CTE's date bounds too.
+        (RANKED, set()),
+        (YEAR_OVER_YEAR, set()),
+        (SHARE_OF_TOTAL, set()),
+        # The average delay the airlines are ranked by is a figure.
+        (
+            "SELECT Marketing_Airline_Network AS airline,"
+            " RANK() OVER (ORDER BY AVG(DepDelay) DESC) AS delay_rank"
+            " FROM flights GROUP BY Marketing_Airline_Network",
+            {"delay_rank"},
+        ),
+    ],
+)
+def test_a_window_that_counts_ranks_or_looks_back_is_no_figure(sql: str, figures: set[str]) -> None:
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    assert {a.column for a in comparison.assumptions if a.part == "figure"} == figures
+
+
+@pytest.mark.parametrize(
+    ("sql", "figures"),
+    [
+        # Stored final of 2026-12-09.
+        (
+            "SELECT Origin, Dest, COUNT(*) AS scheduled, COUNT(ArrDel15) AS arrived,"
+            " SUM(ArrDel15) AS late, ROUND(100*AVG(ArrDel15),1) AS late_pct,"
+            " MIN(FlightDate) AS first_d, MAX(FlightDate) AS last_d FROM flights"
+            " GROUP BY Origin, Dest HAVING COUNT(ArrDel15) >= 100 ORDER BY late_pct DESC LIMIT 15",
+            set(),
+        ),
+        # Stored final of 2026-12-09: the bounds of a CTE's date bounds over a window.
+        (
+            "WITH period AS (SELECT Origin, FlightDate, WheelsOff, TaxiOut,"
+            " MIN(FlightDate) OVER () AS first_flight_date,"
+            " MAX(FlightDate) OVER () AS last_flight_date FROM flights"
+            " WHERE FlightDate >= DATE '2026-01-01' AND FlightDate < DATE '2027-01-01')"
+            " SELECT Origin AS airport, COUNT(*) AS takeoffs,"
+            " MEDIAN(TaxiOut) AS median_taxi_out_minutes, COUNT(TaxiOut) AS taxi_out_observations,"
+            " MIN(first_flight_date) AS first_flight_date,"
+            " MAX(last_flight_date) AS last_flight_date"
+            " FROM period WHERE WheelsOff IS NOT NULL GROUP BY Origin"
+            " ORDER BY takeoffs DESC, airport LIMIT 10",
+            {"median_taxi_out_minutes"},
+        ),
+        # The days covered hold only date bounds; flights per day and the worst delay measure.
+        (
+            "SELECT MIN(FlightDate) AS first_date, MAX(FlightDate) AS last_date,"
+            " DATEDIFF(MAX(FlightDate), MIN(FlightDate)) + 1 AS days,"
+            " MAX(DepDelay) AS worst_delay,"
+            " COUNT(*) / DATEDIFF(MAX(FlightDate), MIN(FlightDate)) AS flights_per_day"
+            " FROM flights WHERE Origin = 'DEN'",
+            {"worst_delay", "flights_per_day"},
+        ),
+    ],
+)
+def test_the_range_of_dates_a_query_covers_is_no_figure(sql: str, figures: set[str]) -> None:
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    assert {a.column for a in comparison.assumptions if a.part == "figure"} == figures
+
+
+def test_the_least_or_greatest_of_a_text_column_labels_a_group_and_is_no_figure() -> None:
+    sql = (
+        "SELECT Origin, MAX(OriginCityName) AS city, MIN(c.state) AS state,"
+        " MAX(DepDelay) AS worst_delay, AVG(DepDelay) AS avg_dep_delay"
+        " FROM flights JOIN (SELECT Origin AS code, OriginStateName AS state FROM flights) c"
+        " ON c.code = flights.Origin GROUP BY Origin"
+    )
+
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    figures = {a.column for a in comparison.assumptions if a.part == "figure"}
+    assert figures == {"worst_delay", "avg_dep_delay"}
+
+
+def test_a_sum_of_counts_a_cte_writes_is_a_count_and_no_figure() -> None:
+    sql = (
+        "WITH by_airport AS (SELECT Origin, COUNT(DepDelay) AS recorded_departures,"
+        " COUNT(*) AS scheduled FROM flights GROUP BY Origin)"
+        " SELECT SUM(recorded_departures) AS recorded, SUM(scheduled) AS total,"
+        " AVG(recorded_departures) AS per_airport FROM by_airport"
+    )
+
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    # The average number of departures per airport is a figure; the totals count flights.
+    assert {a.column for a in comparison.assumptions if a.part == "figure"} == {"per_airport"}
+
+
+def test_an_aggregate_the_query_orders_by_is_read_like_one_it_selects() -> None:
+    sql = (
+        "SELECT Marketing_Airline_Network AS airline, ROUND(AVG(DepDelay), 1) AS avg_dep_delay,"
+        " ROUND(SUM(ArrDelayMinutes) * 1.0 / COUNT(*), 2) AS avg_arr_delay,"
+        " 100.0 * SUM(CarrierDelay) / SUM(ArrDelayMinutes) AS carrier_share"
+        " FROM flights WHERE Origin = 'ORD' GROUP BY Marketing_Airline_Network"
+        " ORDER BY AVG(DepDelay) DESC, SUM(ArrDelayMinutes) / COUNT(*) DESC,"
+        " SUM(CarrierDelay) / SUM(ArrDelayMinutes) DESC, AVG(ArrDelay) DESC, AVG(ArrDel15) DESC,"
+        " AVG(Cancelled) DESC, COUNT(*) DESC, MAX(FlightDate) DESC"
+    )
+
+    comparison = compared(sql, measure=None, citations=(), answered=())
+
+    assert [(r.column, r.sql, r.measure) for r in comparison.rates] == [
+        (None, "AVG(ArrDel15)", None),
+        (None, "AVG(Cancelled)", "Cancellation rate"),
+    ]
+    assert [(a.column, a.sql) for a in comparison.assumptions if a.part == "figure"] == [
+        ("avg_dep_delay", "ROUND(AVG(DepDelay), 1)"),
+        ("avg_arr_delay", "ROUND(SUM(ArrDelayMinutes) * 1.0 / COUNT(*), 2)"),
+        ("carrier_share", "100.0 * SUM(CarrierDelay) / SUM(ArrDelayMinutes)"),
+        (None, "AVG(ArrDelay)"),
+    ]
+
+
+def test_having_conditions_are_filters_that_narrow_no_rate() -> None:
+    # Stored final of 2026-12-09.
+    sql = (
+        "SELECT Year, Quarter, COUNT(*) AS scheduled_flights,"
+        " ROUND(AVG(CASE WHEN ArrDel15 = 0 AND Cancelled = 0 AND Diverted = 0 THEN 1.0 ELSE 0.0"
+        " END), 4) AS on_time_rate, ROUND(AVG(ArrDelay), 2) AS avg_arrival_delay_min"
+        " FROM flights WHERE Quarter <= 3 GROUP BY ROLLUP(Year, Quarter) HAVING Year IS NOT NULL"
+        " ORDER BY Year, Quarter NULLS LAST"
+    )
+
+    comparison = compared(sql, citations=(), answered=(), question="Are delays getting worse?")
+
+    assert [
+        (a.part, a.sql, a.tag, a.flags, a.notes)
+        for a in comparison.assumptions
+        if a.part in ("period", "filter")
+    ] == [
+        ("period", "Quarter <= 3", "agent's choice", (), ()),
+        ("filter", "NOT Year IS NULL", "agent's choice", (), ()),
+    ]
+
+
+# Stored final of 2026-12-09: every count and the share sum Flights.
+LATE_AIRCRAFT = (
+    "SELECT SUM(Flights) AS late_arrivals, SUM(CASE WHEN LateAircraftDelay > 0"
+    " AND LateAircraftDelay > CarrierDelay AND LateAircraftDelay > WeatherDelay"
+    " AND LateAircraftDelay > NASDelay AND LateAircraftDelay > SecurityDelay"
+    " THEN Flights ELSE 0 END)"
+    " AS mainly_late_aircraft, ROUND(100.0 * SUM(CASE WHEN LateAircraftDelay > 0"
+    " AND LateAircraftDelay > CarrierDelay AND LateAircraftDelay > WeatherDelay"
+    " AND LateAircraftDelay > NASDelay AND LateAircraftDelay > SecurityDelay"
+    " THEN Flights ELSE 0 END)"
+    " / NULLIF(SUM(Flights), 0), 2) AS share_pct, SUM(CASE WHEN LateAircraftDelay IS NULL"
+    " OR CarrierDelay IS NULL OR WeatherDelay IS NULL OR NASDelay IS NULL OR SecurityDelay IS NULL"
+    " THEN Flights ELSE 0 END) AS missing_cause_fields FROM flights"
+    " WHERE FlightDate >= DATE '2026-07-01' AND FlightDate < DATE '2026-10-01' AND ArrDelay >= 15"
+)
+
+
+@pytest.mark.parametrize(
+    ("facts", "counts"),
+    [
+        # Measured by the loader: a value on every row, 1 at the least and the greatest.
+        ({"null_share": 0.0, "non_null": 13594671, "range": {"min": 1, "max": 1}}, True),
+        # 3 NULLs round to a null share of 0.
+        ({"null_share": 0.0, "non_null": 13594668, "range": {"min": 1, "max": 1}}, False),
+        ({"null_share": 0.000001, "non_null": 13594660, "range": {"min": 1, "max": 1}}, False),
+        ({"null_share": 0.0, "non_null": 13594671, "range": {"min": 0, "max": 1}}, False),
+        # Measured before the loader recorded the count of values or the least and greatest
+        # value of a number column.
+        ({"null_share": 0.0, "range": {"min": 1, "max": 1}}, False),
+        ({"null_share": 0.0, "non_null": 13594671}, False),
+    ],
+)
+def test_a_sum_of_a_column_measured_as_1_on_every_row_counts_rows(
+    tmp_path: Path, facts: dict[str, object], counts: bool
+) -> None:
+    lines = (ROOT / "ledger" / "flights.jsonl").read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in lines]
+    flights = next(row for row in rows if row["subject"] == "flights.Flights")
+    flights["facts"] = {"rows": 13594671, "type": "INT", "approx_distinct": 1, **facts}
+    ledger = tmp_path / "flights.jsonl"
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    profile = load_ledger(ledger).profile()
+
+    comparison = compare(LATE_AIRCRAFT, SCHEMA, profile, GLOSSARY, None, (), (), "Why late?")
+
+    figures = [a.column for a in comparison.assumptions if a.part == "figure"]
+    if counts:
+        assert [(r.column, r.measure) for r in comparison.rates] == [("share_pct", None)]
+        assert next(a.sql for a in comparison.assumptions if a.part == "rate: on top") == (
+            "LateAircraftDelay > 0 AND LateAircraftDelay > CarrierDelay"
+            " AND LateAircraftDelay > WeatherDelay AND LateAircraftDelay > NASDelay"
+            " AND LateAircraftDelay > SecurityDelay"
+        )
+        assert figures == []
+    else:
+        assert comparison.rates == ()
+        assert figures == [
+            "late_arrivals",
+            "mainly_late_aircraft",
+            "share_pct",
+            "missing_cause_fields",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "rates", "figures"),
+    [
+        # `flights` here is a count of planes, not the Flights column that is 1 on every row.
+        (
+            "WITH d AS (SELECT FlightDate, Cancelled, COUNT(DISTINCT Tail_Number) AS flights"
+            " FROM flights GROUP BY FlightDate, Cancelled)"
+            " SELECT SUM(CASE WHEN Cancelled = 1 THEN flights ELSE 0 END) / SUM(flights) AS share"
+            " FROM d",
+            [],
+            ["share"],
+        ),
+        # `ArrDel15` outside is each airport's late share, not the 0/1 column: their average is
+        # no share of flights.
+        (
+            "SELECT AVG(ArrDel15) AS share FROM"
+            " (SELECT Origin, AVG(ArrDel15) AS ArrDel15 FROM flights GROUP BY Origin) AS t",
+            [("ArrDel15", None)],
+            ["share"],
+        ),
+        # The same through a join: `a.ArrDel15` is the joined subquery's average.
+        (
+            "SELECT f.Origin, AVG(a.ArrDel15) AS share FROM flights AS f"
+            " JOIN (SELECT Origin, AVG(ArrDel15) AS ArrDel15 FROM flights GROUP BY Origin) AS a"
+            " ON a.Origin = f.Origin GROUP BY f.Origin",
+            [("ArrDel15", None)],
+            ["share"],
+        ),
+        # Columns of the table joined to a CTE are the table's own: the 0/1 column, the date
+        # bound and the column that holds 1 on every row.
+        (
+            "WITH busiest AS (SELECT Origin, COUNT(*) AS departures FROM flights GROUP BY Origin)"
+            " SELECT b.Origin, AVG(f.ArrDel15) AS late_share, MIN(f.FlightDate) AS first_date,"
+            " SUM(f.Flights) AS n FROM busiest AS b JOIN flights AS f ON f.Origin = b.Origin"
+            " GROUP BY b.Origin",
+            [("late_share", None)],
+            [],
+        ),
+        (
+            "WITH busiest AS (SELECT Origin AS hub, COUNT(*) AS departures FROM flights"
+            " GROUP BY Origin)"
+            " SELECT hub, AVG(ArrDel15) AS late_share, MIN(FlightDate) AS first_date,"
+            " SUM(Flights) AS n FROM busiest JOIN flights ON Origin = hub GROUP BY hub",
+            [("late_share", None)],
+            [],
+        ),
+        # A CTE that passes every column of the table on, joined to a lookup table.
+        (
+            "WITH recent AS (SELECT * FROM flights WHERE Year = 2026)"
+            " SELECT c.description, AVG(ArrDel15) AS late_share, MIN(FlightDate) AS first_date,"
+            " SUM(Flights) AS n FROM recent AS r"
+            " JOIN cancellation_codes AS c ON r.CancellationCode = c.code GROUP BY c.description",
+            [("late_share", None)],
+            [],
+        ),
+    ],
+)
+def test_a_column_is_what_the_source_it_is_read_from_writes(
+    sql: str, rates: list[tuple[str, str | None]], figures: list[str]
+) -> None:
+    profile = dataclasses.replace(PROFILE, always_one=frozenset({"flights.Flights"}))
+
+    comparison = compare(sql, SCHEMA, profile, GLOSSARY, None, (), (), "Which share?")
+
+    assert [(r.column, r.measure) for r in comparison.rates] == rates
+    assert [a.column for a in comparison.assumptions if a.part == "figure"] == figures
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT COUNT_IF(Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 0) / COUNT(Flights)"
+        " AS on_time FROM flights",
+        "SELECT COUNT(CASE WHEN Cancelled = 0 AND Diverted = 0 AND ArrDel15 = 0 THEN Flights END)"
+        " / COUNT(*) AS on_time FROM flights",
+    ],
+)
+def test_a_count_of_a_column_measured_as_1_on_every_row_counts_every_row(sql: str) -> None:
+    profile = dataclasses.replace(PROFILE, always_one=frozenset({"flights.Flights"}))
+
+    comparison = compare(sql, SCHEMA, profile, GLOSSARY, None, (), (), "What is the on-time rate?")
+
+    assert [(r.column, r.measure) for r in comparison.rates] == [("on_time", "On-time rate")]
+    assert tags(comparison) == [("rate: on top", "certified")]
+    assert comparison.flag_count == 0

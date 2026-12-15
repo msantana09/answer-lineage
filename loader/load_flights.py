@@ -466,13 +466,16 @@ def ledger_row(subject: str, statement: str, facts: dict, source: str, at: str) 
     }
 
 
+NUMBER_TYPES = ("INT", "DOUBLE")
+
+
 def column_exprs(c: str, t: str, *, key: bool) -> list[tuple[str, str]]:
     """(name, expression) pairs measured for one column; shared by the pass and the ledger."""
     q = f"`{c}`"
     exprs = [("non_null", f"count({q})"), ("approx_distinct", f"approx_count_distinct({q})")]
     if key:
         exprs.append(("distinct", f"count(DISTINCT {q})"))
-    if t == "DATE":
+    if t == "DATE" or t in NUMBER_TYPES:
         exprs += [("min", f"min({q})"), ("max", f"max({q})")]
     return exprs
 
@@ -556,6 +559,7 @@ def profile(
             "rows": rows,
             "type": t,
             "approx_distinct": s["approx_distinct"],
+            "non_null": s["non_null"],
             "null_share": round(null_share, 6),
         }
         source = column_source(table, c, t, key=c in keys)
@@ -571,6 +575,9 @@ def profile(
             else:
                 spread = "about " + distinct_values(s["approx_distinct"])
             statement = f"{subject} has {spread} across {rows:,} rows, NULL in {pct(null_share)}"
+            if t in NUMBER_TYPES:
+                facts["range"] = {"min": s["min"], "max": s["max"]}
+                statement += f"; its values run from {s['min']} to {s['max']}"
             if c in dates:
                 share, check_sql = dates[c]
                 facts["date"] = {"format": DATE_FORMAT, "parse_share": round(share, 6)}

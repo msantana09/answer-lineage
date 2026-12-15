@@ -59,6 +59,7 @@ STYLESHEET = "".join(
 _PART_WORDS = {
     "rate: on top": "Counted as meeting the measure",
     "rate: underneath": "Counted underneath",
+    "figure": "Figure",
     "period": "Period",
     "filter": "Which flights",
     "grouping": "Broken down by",
@@ -255,9 +256,9 @@ def _asked_defined_executed(
 ) -> str:
     """A measure line per certified measure the rates are compared with or the agent names and
     the flags about the whole query under them, then one row per assumption: its part (with its
-    rate's column when the query has several rates), the reply it cites (or the asker's question,
-    when that backs it), the certified fragment for its part, the executed fragment with its
-    glossary terms, flags and notes, and its source."""
+    rate's column when the query has several rates, and a figure's alias), the reply it cites (or
+    the asker's question, when that backs it), the certified fragment for its part, the executed
+    fragment with its glossary terms, flags and notes, and its source."""
     comparison = answer["comparison"]
     measures = {m.name: m for m in glossary.measures}
     checks = measure_checks(answer)
@@ -297,6 +298,8 @@ def _asked_defined_executed(
             part = "Counted as not meeting the measure"
         if rate is not None and rate["column"] is not None and len(rates) > 1:
             part += f" ({escape(rate['column'])})"
+        if a["part"] == "figure" and a.get("column") is not None:
+            part += f" ({escape(a['column'])})"
         rows.append(
             f"<tr><td>{part}</td><td>{cited}</td>"
             f"<td>{_defined(a['part'], measure)}</td><td>{executed}</td>"
@@ -333,7 +336,10 @@ def _measure_line(measure: Measure | None, certified: bool, turned: bool, agent:
 
 
 def _defined(part: str, measure: Measure | None) -> str:
-    """The certified fragment for an assumption's part, or "Not certified"."""
+    """The certified fragment for an assumption's part, "No certified measure" for a figure, or
+    "Not certified"."""
+    if part == "figure":
+        return "No certified measure"
     if measure is None:
         return "Not certified"
     calculation = measure.calculation

@@ -27,8 +27,18 @@ class DateMark(BaseModel):
     parse_share: float
 
 
+class Bounds(BaseModel):
+    """A column's least and greatest value: a date as written, or a number."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min: int | float | str
+    max: int | float | str
+
+
 class Facts(BaseModel):
-    """A row's measurements. The marks are typed; the other facts are kept as recorded."""
+    """A row's measurements. The marks, the counts of rows and values and the bounds are typed;
+    the other facts are kept as recorded."""
 
     model_config = ConfigDict(frozen=True, extra="allow")
 
@@ -38,6 +48,13 @@ class Facts(BaseModel):
     """Present on a column whose values are dates."""
     unique: bool | None = None
     """Present on a key column: whether each value identifies one row of its table."""
+    rows: int | None = None
+    """On a column, the rows of its table; on a code value, the rows holding it."""
+    non_null: int | None = None
+    """Present on a column when the measurement recorded it: the rows where it is not NULL."""
+    range: Bounds | None = None
+    """Present on a date column holding a value, and on a number column holding a value when
+    the measurement took its bounds: its least and greatest value."""
 
 
 class Row(BaseModel):
@@ -72,7 +89,20 @@ class Ledger:
             dates=frozenset(row.subject for row in rows if row.facts.date is not None),
             coded=frozenset(row.subject for row in rows if row.facts.coded),
             unique=frozenset(row.subject for row in rows if row.facts.unique),
+            always_one=frozenset(row.subject for row in rows if _always_one(row.facts)),
         )
+
+
+def _always_one(facts: Facts) -> bool:
+    """Whether a column is measured to hold a value on every row, with 1 as its least and its
+    greatest value. The exact count of values is read, not the null share, which is rounded."""
+    bounds = facts.range
+    return (
+        facts.rows is not None
+        and facts.non_null == facts.rows
+        and bounds is not None
+        and bounds.min == 1 == bounds.max
+    )
 
 
 def load_ledger(path: Path) -> Ledger:

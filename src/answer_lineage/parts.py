@@ -14,6 +14,7 @@ from datetime import datetime
 from html import escape
 from typing import Any, Literal, NamedTuple
 
+from answer_lineage.compare import NO_CERTIFIED_MEASURE
 from answer_lineage.glossary import Glossary
 from answer_lineage.prose import number_spans
 from answer_lineage.receipt import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
@@ -333,12 +334,14 @@ def measure_label(measure: str, turned: bool) -> str:
 
 
 def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
-    """The tags under an answer, from its comparison: each certified measure its rates are
-    compared with, each reply its final query rests on, the asker's question when it does, and
-    the count of the agent's own choices. Each opens the details panel at "What this answer
-    rests on" (`data-go="rests"`)."""
+    """The tags under an answer, from its comparison: the count of figures and rates no certified
+    measure covers, each certified measure its rates are compared with, each reply its final
+    query rests on, the asker's question when it does, and the count of the agent's own choices.
+    Each opens the details panel at "What this answer rests on" (`data-go="rests"`)."""
     comparison = answer["comparison"]
-    tags = [
+    uncertified = sum(NO_CERTIFIED_MEASURE in a["flags"] for a in comparison["assumptions"])
+    tags = [f"Not certified: {_count(uncertified, 'figure')}"] if uncertified else []
+    tags += [
         f"Certified: {measure_label(check.measure, check.reversed)}"
         if check.certified
         else f"{measure_label(check.measure, check.reversed)}, not confirmed as certified"

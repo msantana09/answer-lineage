@@ -61,6 +61,7 @@ PROFILE = Profile(
         }
     ),
     unique=frozenset({"mdrfoi.MDR_REPORT_KEY", "airports.code", "airport_ids.code"}),
+    always_one=frozenset(),
 )
 
 
