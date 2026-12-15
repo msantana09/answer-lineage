@@ -12,27 +12,61 @@ person asking said, and which the agent chose on its own.
 
 ## What the asker sees
 
-![An answer to "how often are evening flights out of denver late?" with its tags and details](docs/receipt.jpg)
+![An answer to "Which airline had the worst delays out of Chicago last winter?" with its tags](docs/answer.jpg)
 
-Someone asked how often evening flights out of Denver are late. Claude asked which departure times
-count as evening, offering three ranges, and the asker picked 5 pm to midnight. The answer's tags
-come from the gate's reading of the final query, not from Claude:
+Someone asked which airline had the worst delays out of Chicago last winter. Claude asked whether
+"airline" meant the name the ticket was sold under or the company that flew the plane, and the
+asker picked the name on the ticket. The answer's tags come from the gate's reading of the final
+query, not from Claude:
 
-- **Certified: On-time rate, reversed.** The late share counts late arrivals, the reverse of what
-  the certified on-time rate counts.
-- **Certified: On-time rate.** The query also computes the certified measure as signed off.
-- **You said.** The 5 pm and midnight bounds match the asker's reply.
-- **Claude's own choices: 2.** Leaving cancelled and diverted flights out of the late share
-  differs from the certified measure, and nobody asked for it; reading "Denver" as the airport
-  code `DEN` is Claude's call too.
+- **Not certified: 7 numbers.** The average delays and late shares are figures no certified
+  measure covers. Each of those numbers is tinted amber and opens to the SQL that computed it.
+- **Certified: Cancellation rate.** Spirit's 6.6% counts the cancelled flights the certified
+  measure counts. The query also leaves out rows whose cancelled field is blank, a condition the
+  certified measure lacks; the reviewer's table flags it as Claude's choice.
+- **You said, not confirmed.** The answer groups airlines by the brand on the ticket, as the asker
+  chose, but the reply does not name the glossary term for that column ("brand" or "marketing
+  airline"), so the gate cannot confirm the grouping from the reply's words.
+- **Claude's own choices: 9.** Among them, last winter as December 2025 to February 2026, and
+  Chicago as O'Hare and Midway together.
 
-Highlighted numbers were found in the final query's result; a dotted one was not. A highlighted
-number tinted amber comes from a figure no certified measure covers, such as an average delay,
-and opens to that figure's SQL; a **Not certified** tag counts those numbers.
+Highlighted numbers were found in the final query's result; a dotted one was not. A run from the
+question to the reviewer's view, screen by screen: [docs/walkthrough.md](docs/walkthrough.md).
 
 ## How it works
 
-- **The gate** is an [MCP](https://modelcontextprotocol.io) server and holds the only warehouse
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"lineColor": "#475569", "edgeLabelBackground": "#ffffff"}}}%%
+flowchart LR
+  subgraph panel [" "]
+    direction LR
+    agent["Claude Code or Codex"]:::agent
+    runner["Runner"]:::ours
+    files["Glossary, schema, ledger<br/>(files in the repo)"]:::ours
+    gate["Gate<br/>statement check · comparison · number check"]:::gate
+    log[("Receipt log")]:::ours
+    wh[("Databricks SQL warehouse")]:::data
+    asker(["Asker, in a browser"]):::you
+    runner -- "starts" --> agent
+    runner -- "takes each new question" --> gate
+    agent -- "five tools only" --> gate
+    files -- "loaded at start" --> gate
+    gate -- "read-only SQL, the only login" --> wh
+    gate -- "every call" --> log
+    asker -- "asks, replies, reads the two views" --> gate
+  end
+  style panel fill:#ffffff,stroke:#d0d7de
+  classDef you fill:#ffffff,stroke:#334155,stroke-width:1.5px,color:#0f172a
+  classDef agent fill:#1e293b,stroke:#64748b,color:#ffffff
+  classDef data fill:#ffffff,stroke:#334155,stroke-width:1.5px,color:#0f172a
+  classDef ours fill:#ffffff,stroke:#0f766e,stroke-width:1.5px,color:#0f172a
+  classDef gate fill:#0f766e,stroke:#0f766e,color:#ffffff
+```
+
+Teal marks answer-lineage, with the gate in solid teal; the agent is the dark box; everything
+else is outside the project.
+
+- **The gate** is an MCP server and holds the only warehouse
   login. Agents get five tools: search the glossary, look up what is on record about a table,
   column or code value, ask the person who asked what they mean (with options), run a query to
   explore, and answer with one final query, or decline when the data cannot answer.
@@ -62,6 +96,11 @@ and opens to that figure's SQL; a **Not certified** tag counts those numbers.
 - **Two views** come from the gate's log: the asker's (the answer and what it assumes) and the
   reviewer's (the same, plus the flags, the final query and every search, question and query the
   agent made, including the ones the gate refused and the questions that got no reply).
+
+The reviewer's view of the answer above sets each part of the final query beside the certified
+definition and what the asker said, and names where it came from:
+
+![The reviewer's table for the Chicago answer: each part of the final query, what was asked, the certified definition, what ran, and its source](docs/review-table.jpg)
 
 ## The dataset
 
@@ -211,10 +250,17 @@ PYTHONPATH=src uv run python -m answer_lineage.report questions/flights.json run
 | `ledger/` | What is known about each column and code value, per dataset |
 | `glossary/` | The business terms and certified measures, per dataset |
 | `scripts/` | Asking a question, running a question file through both agents, answering the agent's questions, opening a run's views, running the questions asked in the browser |
-| `questions/` | The question files the runs take: per question its `id`, `level`, `question`, `intended_meaning` (what its asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data cannot answer it, `reference_sql`: one row of the values a right answer states, where a column named `<x>_percent` is a share in percent (stated only with `%` or `percent`) and a column named `<x>_name` is the name that may state column `<x>`'s code |
-| `gate.json`, `codex.toml` | How Claude Code and Codex reach the gate, with its tools only |
-| `docs/` | The README's screenshot |
+| `questions/` | The question files the runs take (fields below) |
+| `gate.json` | How Claude Code reaches the gate, with its tools only |
+| `codex.toml` | How Codex reaches the gate, with its tools only |
+| `docs/` | The walkthrough of one run and the screenshots |
 | `.env.template` | The settings the gate and the launchers read |
+
+A question file holds per question its `id`, `level`, `question`, `intended_meaning` (what its
+asker meant), `expected` (`ask`, `flag` or `cannot answer`), `expected_note` and, unless the data
+cannot answer it, `reference_sql`: one row of the values a right answer states, where a column
+named `<x>_percent` is a share in percent (stated only with `%` or `percent`) and a column named
+`<x>_name` is the name that may state column `<x>`'s code.
 
 ## Development
 
