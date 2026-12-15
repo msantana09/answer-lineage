@@ -10,6 +10,11 @@ the gate reads it, never writes it for the agent, runs the one query the agent a
 records what that answer assumes: which parts match a certified definition, which rest on what the
 person asking said, and which the agent chose on its own.
 
+> [!TIP]
+> **[See one run, start to finish](docs/walkthrough.md):** a question asked in the browser, the
+> agent asking what it meant, the answer and its tags, and the reviewer's view, with a diagram of
+> where the gate checks each call.
+
 ## What the asker sees
 
 ![An answer to "Which airline had the worst delays out of Chicago last winter?" with its tags](docs/answer.jpg)
