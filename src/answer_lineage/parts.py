@@ -455,7 +455,14 @@ def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
         if number["matched"]:
             found = '<span class="src q">Matches the final query\'s result</span>'
         elif "earlier query" in number["also_in"]:
-            found = '<span class="src w">Matches an earlier query\'s result</span>'
+            # A line written before the gate recorded which query matched has no `earlier`.
+            queries = [_earlier_query(query) for query in number.get("earlier", [])]
+            which = (
+                f"the result of {' and of '.join(queries)}"
+                if queries
+                else "an earlier query's result"
+            )
+            found = f'<span class="src w">Matches {which}</span>'
         else:
             places = [_ALSO_IN[source] for source in number["also_in"] if source in _ALSO_IN]
             what = (
@@ -469,6 +476,13 @@ def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
         )
     table = f'<table class="nums"><tbody>{"".join(rows)}</tbody></table>' if rows else ""
     return table + check_line(prose, agent)
+
+
+def _earlier_query(query: Mapping[str, Any]) -> str:
+    """An earlier query of the run by what it answers and when it ran, as its step shows it."""
+    purpose = query["question"]
+    named = f"the query “{escape(purpose)}”" if purpose else "the query"
+    return f"{named} at {time_html(query['at'], 'second')}"
 
 
 def steps_html(

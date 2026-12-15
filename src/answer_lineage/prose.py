@@ -9,7 +9,8 @@ with it, so `13.6 million` matches 13,594,671. Rounding applies only to a value 
 significant digit at or above the last digit shown; a smaller value matches only when equal, so
 `1` does not match 0.78 nor `0` match 0.12. A number that matches no result value is
 recorded with where else it appears: a figure an earlier query of the run computed (matched the
-same way; the caller passes only computed columns, never codes or stored values), the question,
+same way; the caller passes only computed columns, never codes or stored values; each such query
+is recorded with the number, by its time, purpose and SQL), the question,
 the asker's replies, the definition of a certified measure the agent names or the final query's
 rates are compared with, or the final query. One found in an earlier result, the definition or
 the query (the 15 of "less than 15 minutes", the 0 of `ArrDel15 = 0`) is noted, not flagged; any
@@ -56,6 +57,18 @@ _SCALES = {"thousand": 3, "million": 6, "billion": 9}
 _YEAR = re.compile(r"(?:19|20)\d\d")
 
 
+class EarlierQuery(BaseModel):
+    """An earlier query of the run, as its receipt line records it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    at: str
+    """When its line was written."""
+    question: str | None
+    """What the agent said it answers; None when it said nothing."""
+    sql: str
+
+
 class ProseNumber(BaseModel):
     """One number in the written answer and what the check found."""
 
@@ -67,6 +80,8 @@ class ProseNumber(BaseModel):
     """Whether a result value, rounded to the digits shown, equals it."""
     also_in: tuple[Source, ...]
     """For an unmatched number, where else the same number appears."""
+    earlier: tuple[EarlierQuery, ...] = ()
+    """For an unmatched number, each earlier query whose computed figures hold it, in run order."""
 
 
 def check_prose(
@@ -76,14 +91,17 @@ def check_prose(
     replies: Iterable[str],
     definition: str,
     query: str,
-    earlier: Sequence[Mapping[str, Any]],
+    earlier: Sequence[tuple[EarlierQuery, Sequence[Mapping[str, Any]]]],
 ) -> tuple[ProseNumber, ...]:
     """Each number in `text`, years, dates and clock times left out, checked against the numbers in
     `rows`, in the order the text writes them. `definition` is the definitions of the certified
     measures the agent names or the final query's rates are compared with, empty when there is
-    none. `earlier` is the rows of the run's other queries, as their JSON lines hold them."""
+    none. `earlier` is the run's other queries, each with its rows as its JSON line holds them."""
     values = [value for row in rows for value in _numbers_in_row(row)]
-    earlier_values = [value for row in earlier for value in _numbers_in_row(row, as_text=True)]
+    earlier_values = [
+        (earlier_query, [value for row in its_rows for value in _numbers_in_row(row, as_text=True)])
+        for earlier_query, its_rows in earlier
+    ]
     elsewhere: dict[Source, set[Decimal]] = {
         "question": _plain_numbers(question),
         "asker's replies": {number for reply in replies for number in _plain_numbers(reply)},
@@ -94,11 +112,19 @@ def check_prose(
     for written in written_numbers(text):
         matched = any(written.states(value) for value in values)
         also_in: tuple[Source, ...] = ()
+        found_in: tuple[EarlierQuery, ...] = ()
         if not matched:
             also_in = tuple(name for name, seen in elsewhere.items() if written.number in seen)
-            if any(written.states(value) for value in earlier_values):
+            found_in = tuple(
+                earlier_query
+                for earlier_query, computed in earlier_values
+                if any(written.states(value) for value in computed)
+            )
+            if found_in:
                 also_in = ("earlier query", *also_in)
-        checked.append(ProseNumber(written=written.written, matched=matched, also_in=also_in))
+        checked.append(
+            ProseNumber(written=written.written, matched=matched, also_in=also_in, earlier=found_in)
+        )
     return tuple(checked)
 
 

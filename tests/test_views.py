@@ -284,7 +284,14 @@ def test_every_value_from_a_person_an_agent_or_the_dataset_is_escaped(
             question=HOSTILE,
             sql=HOSTILE,
             text=HOSTILE,
-            prose=[],
+            prose=[
+                {
+                    "written": "1",
+                    "matched": False,
+                    "also_in": ["earlier query"],
+                    "earlier": [{"at": HOSTILE, "question": HOSTILE, "sql": HOSTILE}],
+                }
+            ],
             answer=envelope([{HOSTILE: HOSTILE}]),
             comparison={
                 "rates": [

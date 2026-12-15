@@ -65,7 +65,7 @@ from answer_lineage.compare import Answered, Citation, compare
 from answer_lineage.glossary import Entry, Glossary, load_glossary, search
 from answer_lineage.ledger import Ledger, Row, load_ledger, load_schema
 from answer_lineage.parts import envelope_rows
-from answer_lineage.prose import check_prose
+from answer_lineage.prose import EarlierQuery, check_prose
 from answer_lineage.receipt import (
     NOTHING_ON_RECORD,
     Receipt,
@@ -592,15 +592,18 @@ class Gate:
         )
         counted = {measure, *(rate.measure for rate in comparison.rates)}
         definition = " ".join(m.definition for m in self.glossary.measures if m.name in counted)
-        earlier = []
+        earlier: list[tuple[EarlierQuery, list[dict[str, Any]]]] = []
         for line in self.run_lines(run_id):
             if line["kind"] != "query":
                 continue
-            computed = _computed_columns(check_statement(line["receipt"]["sql"], self.schema))
-            earlier += [
+            receipt = line["receipt"]
+            computed = _computed_columns(check_statement(receipt["sql"], self.schema))
+            figures = [
                 {name: value for name, value in row.items() if name.lower() in computed}
                 for row in envelope_rows(line["answer"])
             ]
+            ran = EarlierQuery(at=line["at"], question=receipt["question"], sql=receipt["sql"])
+            earlier.append((ran, figures))
         prose = check_prose(
             text, records, question, [asked.reply for asked in answered], definition, sql, earlier
         )

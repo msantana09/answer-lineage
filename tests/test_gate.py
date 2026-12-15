@@ -869,7 +869,7 @@ async def test_a_number_from_an_earlier_query_of_the_run_is_noted_apart_from_the
             page = (await http.get("/runs/run-1/asker")).text
             review = plain((await http.get("/runs/run-1/reviewer")).text)
 
-    line = log_lines(tmp_path)[-1]
+    before_5, states, line = log_lines(tmp_path)
     assert [(n["written"], n["matched"], n["also_in"]) for n in line["prose"]] == [
         ("35.7%", True, []),
         ("19.9%", False, ["earlier query"]),
@@ -877,8 +877,18 @@ async def test_a_number_from_an_earlier_query_of_the_run_is_noted_apart_from_the
         ("5", False, []),
         ("7", False, ["earlier query"]),
     ]
+    # Each figure names the earlier query it matches, so a reviewer can tell which one.
+    assert [n["earlier"] for n in line["prose"]] == [
+        [],
+        [{"at": before_5["at"], "question": "before 5 pm", "sql": sql}],
+        [],
+        [],
+        [{"at": states["at"], "question": "states", "sql": by_state}],
+    ]
     assert re.findall(r'<span class="d">([^<]*)</span>', page) == ["19.9%", "42%", "5", "7"]
-    assert numbers_shown(page)[1] == ("19.9%", "Matches an earlier query's result")
+    assert numbers_shown(page)[1][0] == "19.9%"
+    assert numbers_shown(page)[1][1].startswith("Matches the result of the query “before 5 pm”")
+    assert numbers_shown(page)[4][1].startswith("Matches the result of the query “states”")
     assert "2 numbers not in the result" in review
     assert "Noted 19.9% (in an earlier query's result)" in review
 
