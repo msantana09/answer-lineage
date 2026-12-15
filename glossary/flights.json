@@ -155,7 +155,7 @@
     {
       "group": "Times",
       "name": "Calendar periods",
-      "definition": "Date, day of week, month, and quarter. Quarters are calendar quarters: January to March is the first. Seasons and holiday periods are not defined.",
+      "definition": "Date, day of week, month, and quarter. Quarters are calendar quarters: January to March is the first. Seasons and holiday periods are not defined, so the agent picks the dates itself (winter as December to February, say) and states them in the answer.",
       "columns": [
         "flights.FlightDate",
         "flights.DayOfWeek",
