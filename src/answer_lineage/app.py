@@ -1019,6 +1019,7 @@ class Ui:
             return JSONResponse({"error": "no question was asked with that run"}, status_code=404)
         except NotRunning as refused:
             return JSONResponse({"error": str(refused)}, status_code=409)
+        self.gate.questions.end_run(request.path_params["run_id"])
         return JSONResponse({"run_id": request.path_params["run_id"]})
 
     def _lines_by_run(self) -> dict[str, list[dict[str, Any]]]:

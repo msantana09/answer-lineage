@@ -59,7 +59,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from answer_lineage.app import Ui
-from answer_lineage.asking import Question, Questions, Reply, ReplyRefused
+from answer_lineage.asking import Question, Questions, Reply, ReplyRefused, RunEnded
 from answer_lineage.calls import Refused, Schema, check_statement, executed_sql
 from answer_lineage.compare import Answered, Citation, compare
 from answer_lineage.glossary import Entry, Glossary, load_glossary, search
@@ -426,7 +426,7 @@ class Gate:
         The question and its options are appended to the receipt log as `asked` before the wait,
         so a question that never gets a reply (its run stopped, the gate restarted) stays on
         record; the question, its options and the reply are appended as `ask` once the reply
-        comes."""
+        comes. Raise `ToolError` when the run ends before the reply."""
         asked = Question(
             id=uuid4().hex,
             run_id=run_id,
@@ -442,7 +442,10 @@ class Gate:
             "asked_at": asked.asked_at,
         }
         self._record("asked", agent, run_id, posed)
-        reply = await self.questions.ask(asked)
+        try:
+            reply = await self.questions.ask(asked)
+        except RunEnded:
+            raise ToolError("the run ended before the asker replied") from None
         self.answered.setdefault(run_id, []).append(
             Answered(question_id=asked.id, question=question, reply=reply.words)
         )

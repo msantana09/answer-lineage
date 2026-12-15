@@ -1243,6 +1243,9 @@ async def test_a_second_question_still_waiting_is_not_shown_as_unanswered(tmp_pa
 async def test_a_run_stopped_while_its_agent_waits_shows_failed_with_no_reply_to_send(
     tmp_path: Path,
 ):
+    """Issue #4: the run's question stops waiting when the run ends, so the home page invites no
+    reply, a late reply reaches no agent and the run's steps show it unanswered."""
+    answers: list[CallToolResult] = []
     async with (
         serving(RecordingEngine(), tmp_path) as url,
         browser(url) as http,
@@ -1250,20 +1253,29 @@ async def test_a_run_stopped_while_its_agent_waits_shows_failed_with_no_reply_to
     ):
         run_id = run_of(await http.post("/runs", data={"question": E1}))
         await runner.post("/runner/claim", json={"agent": "claude"})
-        page = None
         async with agent(url, CLAUDE, run_id=run_id) as client, anyio.create_task_group() as tasks:
-            tasks.start_soon(client.call_tool, "ask", SUMMER)
+
+            async def ask() -> None:
+                answers.append(await client.call_tool("ask", SUMMER))
+
+            tasks.start_soon(ask)
             question = await waiting_question(runner)
             stopped = {"reason": "the runner stopped during the run"}
             await runner.post(f"/runner/{run_id}/done", json=stopped)
-            page = await http.get(f"/runs/{run_id}")
-            await runner.post(f"/questions/{question['id']}", json={"option": 1})
+            page = (await http.get(f"/runs/{run_id}")).text
+            assert "This question did not finish." in page
+            assert "The service stopped while this was running." in page
+            assert "the runner stopped during the run" not in page
+            assert "data-reply=" not in page
+            assert f'data-card="{run_id}"' not in (await http.get("/")).text
+            assert (await runner.get("/questions")).json() == []
+            late = await runner.post(f"/questions/{question['id']}", json={"option": 1})
+            assert late.status_code == 404
+        after = await state(http, run_id, lines=0)
+        assert after["waiting"] is None and "no reply came" in after["steps"]
 
-    assert page is not None
-    assert "This question did not finish." in page.text
-    assert "The service stopped while this was running." in page.text
-    assert "the runner stopped during the run" not in page.text
-    assert "data-reply=" not in page.text
+    (answer,) = answers
+    assert answer.is_error and "the run ended before the asker replied" in text(answer)
 
 
 # A question with markup and quotes, which must reach a page's text, field and box unharmed.

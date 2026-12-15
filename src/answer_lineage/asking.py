@@ -35,6 +35,10 @@ class Reply(BaseModel):
     """The picked option's text, or the asker's own words."""
 
 
+class RunEnded(Exception):
+    """The question's run ended before the asker replied."""
+
+
 class ReplyRefused(Exception):
     """A reply that names no option of the question and gives no words, or both; the message
     says which."""
@@ -54,20 +58,26 @@ class Questions:
         self._waiting: dict[str, _Waiting] = {}
 
     async def ask(self, asked: Question) -> Reply:
-        """Wait for the asker's reply to `asked`, for as long as it takes, and return it. A call
-        cancelled while waiting takes its question off the list."""
+        """Wait for the asker's reply to `asked`, for as long as it takes, and return it; raise
+        `RunEnded` when its run ends first (`end_run`). A call cancelled while waiting takes its
+        question off the list."""
         waiting = _Waiting(asked)
         self._waiting[asked.id] = waiting
         try:
             await waiting.answered.wait()
         finally:
-            del self._waiting[asked.id]
+            self._waiting.pop(asked.id, None)
         if waiting.reply is None:
-            raise RuntimeError("a question was answered without a reply")
+            raise RunEnded
         return waiting.reply
 
     def waiting(self) -> list[Question]:
         return [waiting.question for waiting in self._waiting.values()]
+
+    def end_run(self, run_id: str) -> None:
+        """Take a run's questions off the list and end their waits without a reply."""
+        for question_id in [i for i, w in self._waiting.items() if w.question.run_id == run_id]:
+            self._waiting.pop(question_id).answered.set()
 
     def answer(self, question_id: str, option: int | None, words: str | None) -> Reply:
         """Reply to a waiting question with an option, counted from 1, or with words; raise
