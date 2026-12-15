@@ -165,7 +165,8 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
   padding:10px 14px;font-size:15px;min-height:44px;text-align:left}
 .n{background:var(--num);border:0;border-radius:3px;padding:0 2px;font:inherit;cursor:pointer}
 .n:hover{background:var(--num-hover)}
-.n.u::after{content:"°";color:#7a5500;font-weight:700;margin-left:1px}
+.n.u{background:var(--unc)}
+.n.u:hover{background:var(--unc-hover)}
 .d{border-bottom:1.5px dotted var(--dot-line)}
 .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
 .tag{background:var(--chip);border:1px solid transparent;border-radius:6px;padding:5px 9px;

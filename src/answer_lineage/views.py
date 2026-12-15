@@ -1,7 +1,7 @@
 """The asker view and the reviewer page of one run, written from the gate's receipt log.
 
 The asker view holds the question and the agent's answer, each written number marked:
-highlighted when it is in the final query's result, dotted when not, and with a ° when it comes
+highlighted when it is in the final query's result, dotted when not, and tinted amber when it comes
 from a figure no certified measure covers. Under the answer come the line that says what was
 checked, the tags, what the answer rests on, and the numbers.
 

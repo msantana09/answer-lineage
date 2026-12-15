@@ -310,7 +310,7 @@ def test_the_not_certified_tag_counts_the_figures_the_answer_quotes_and_the_tabl
     asker = asker_view([worst_delays()], GLOSSARY)
     reviewer = reviewer_view([worst_delays()], GLOSSARY)
 
-    assert asker.index("Not certified: 3 figures</button>") < asker.index(
+    assert asker.index("Not certified: 3 numbers</button>") < asker.index(
         "Certified: Cancellation rate</button>"
     )
     assert "Claude&#x27;s own choices: 9</button>" in asker

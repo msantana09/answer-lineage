@@ -177,7 +177,7 @@ def _lined_up(text: str, prose: Sequence[Mapping[str, Any]]) -> bool:
     )
 
 
-UNCERTIFIED_KEY = "° = not certified (tap for its SQL)"
+UNCERTIFIED_KEY = "Amber numbers are not certified; tap one for its SQL."
 """The line under an answer with a number from a figure no certified measure covers."""
 
 
@@ -186,7 +186,7 @@ def answer_text_html(answer: Line) -> str:
     bullet and numbered lists, bold, pipe tables; no HTML, links or images), with each written
     number marked: one in the final query's result is a highlighted button with `data-num` set to
     its index in `prose`, any other is dotted. A highlighted number that comes from a figure no
-    certified measure covers (`uncertified_numbers`) also carries a °, explained in a line under
+    certified measure covers (`uncertified_numbers`) is tinted amber, explained in a line under
     the text. When the numbers found in the text do not line up with `prose`, the text is shown
     unmarked."""
     text, prose = answer["text"], answer["prose"]
@@ -414,20 +414,23 @@ def measure_label(measure: str, turned: bool) -> str:
 
 
 def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
-    """The tags under an answer, from its comparison: the count of figures and rates no certified
-    measure covers that a number of the text comes from, plus those no number can be tied to (not
-    a result column; every one in the query when its numbers do not line up), each certified
-    measure its rates are compared with, each reply its final query rests on, the asker's
-    question when it does, and the count of the agent's own choices. Each opens the details panel
-    at "What this answer rests on" (`data-go="rests"`)."""
+    """The tags under an answer, from its comparison: what no certified measure covers, as the
+    count of the text's numbers marked so (`uncertified_numbers`) and of the figures and rates no
+    number can be tied to (not a result column; every one in the query when its numbers do not
+    line up), each certified measure its rates are compared with, each reply its final query
+    rests on, the asker's question when it does, and the count of the agent's own choices. Each
+    opens the details panel at "What this answer rests on" (`data-go="rests"`)."""
     comparison = answer["comparison"]
     marked = uncertified_numbers(answer)
     if marked is None:
-        uncertified = sum(NO_CERTIFIED_MEASURE in a["flags"] for a in comparison["assumptions"])
+        numbers = 0
+        untied = sum(NO_CERTIFIED_MEASURE in a["flags"] for a in comparison["assumptions"])
     else:
+        numbers = len(marked)
         _, untied = _uncertified_figures(answer)
-        uncertified = untied + len({f for figures in marked.values() for f in figures})
-    tags = [f"Not certified: {_count(uncertified, 'figure')}"] if uncertified else []
+    counts = [_count(numbers, "number")] if numbers else []
+    counts += [_count(untied, "figure")] if untied else []
+    tags = [f"Not certified: {', '.join(counts)}"] if counts else []
     tags += [
         f"Certified: {measure_label(check.measure, check.reversed)}"
         if check.certified
