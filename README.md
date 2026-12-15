@@ -62,6 +62,24 @@ to September 2026, loaded into Databricks as one typed table of flights (every p
 one row per flight) and three lookup tables: carriers, airports and cancellation codes. The
 glossary, the ledger and the question file describe those 21 months.
 
+## Beyond the flights data
+
+The gate's checks name no table or column of the flights data. The schema, the glossary, the
+ledger and the example questions are data files. Pointing the gate at another domain means writing
+those files, changing the file names the gate loads, and rewording the browser page. The statement
+check, the log, the questions to the asker, the number check and the two views carry over as they
+are.
+
+This is a simplified example, though. A certified measure here is a share of one table's rows over
+a date period: the rows meeting a condition over the rows counted (on-time flights over scheduled
+flights), and the comparison reads rates written that way. Measures in an enterprise warehouse are
+usually more involved. They join several tables, sum amounts, count distinct values, divide one sum
+by another (per head, margin), or cannot be added up over time (an account balance). The comparison
+cannot read those yet: a query computing one gets no certified tag, and when the agent names a
+measure the gate flags the query for the reviewer to check by hand. In a warehouse that already
+defines its measures in a semantic layer, such as Unity Catalog metric views, that layer is where
+the glossary would come from.
+
 ## Run it
 
 You need:
