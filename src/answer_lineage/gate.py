@@ -593,7 +593,8 @@ class Gate:
         counted = {measure, *(rate.measure for rate in comparison.rates)}
         definition = " ".join(m.definition for m in self.glossary.measures if m.name in counted)
         earlier: list[tuple[EarlierQuery, list[dict[str, Any]]]] = []
-        for line in self.run_lines(run_id):
+        # Runs in a worker thread, so it reads the log, never the event loop's waiting questions.
+        for line in self._logged(run_id):
             if line["kind"] != "query":
                 continue
             receipt = line["receipt"]
@@ -644,17 +645,21 @@ class Gate:
     def run_lines(self, run_id: str) -> list[dict[str, Any]]:
         """The receipt log's lines for one run, in the order they were written. An `asked` line is
         kept only for a question that got no reply and waits no longer: one that got its reply is
-        recorded whole by its `ask` line, and one still waiting may yet get it."""
-        # Waiting first: a question replied to after this has its `ask` line written by the read.
+        recorded whole by its `ask` line, and one still waiting may yet get it. It reads the
+        waiting questions, so only the event loop calls it."""
         waiting = {question.id for question in self.questions.waiting()}
-        if not self.receipt_log.exists():
-            return []
-        with self.receipt_log.open(encoding="utf-8") as log:
-            lines = [line for text in log if (line := json.loads(text)).get("run_id") == run_id]
+        lines = self._logged(run_id)
         settled = waiting | {line["question_id"] for line in lines if line["kind"] == "ask"}
         return [
             line for line in lines if line["kind"] != "asked" or line["question_id"] not in settled
         ]
+
+    def _logged(self, run_id: str) -> list[dict[str, Any]]:
+        """Every receipt log line of one run, in the order they were written."""
+        if not self.receipt_log.exists():
+            return []
+        with self.receipt_log.open(encoding="utf-8") as log:
+            return [line for text in log if (line := json.loads(text)).get("run_id") == run_id]
 
     def _checked(self, sql: str) -> exp.Query:
         try:
