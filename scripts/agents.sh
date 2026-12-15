@@ -94,6 +94,9 @@ run_claude() {
   workdir=$(mktemp -d)
   (
     cd "$workdir"
+    # Plugin directories named in the launching shell would load their hooks and context into the
+    # agent, which --setting-sources does not cover; the agent sees only the gate's tools.
+    unset CLAUDE_CODE_PLUGIN_DIRS
     ANSWER_LINEAGE_CLAUDE_TOKEN=$claude_token ANSWER_LINEAGE_RUN_ID=$run_id \
       ANSWER_LINEAGE_QUESTION=$(question_header "$question") MAX_MCP_OUTPUT_TOKENS=1000000 \
       claude -p --model claude-opus-5-5 --tools "" --strict-mcp-config \
