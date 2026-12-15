@@ -43,8 +43,11 @@ Highlighted numbers were found in the final query's result; a dotted one was not
   read query over the tables it serves.
 - **The comparison** reads the final query's assumptions from the parsed query, never from its
   text and never by a model, and tags each one certified, "you said" (confirmed against the
-  asker's reply, or a date the question names) or the agent's choice. A difference from the
-  certified calculation is flagged. Every rate in the query is compared on its own: with the
+  asker's reply, or a date the question names) or the agent's choice. A breakdown the asker
+  picked is confirmed when their reply names the glossary term for the column grouped by ("the
+  brand on the ticket"); `GROUP BY 1` and a renamed column are read as the column they stand
+  for. A difference from the certified calculation is flagged. Every rate in the query is
+  compared on its own: with the
   measure the agent names, or the certified measure it counts, or counts the reverse of (a late
   share against the on-time rate). Any other figure the query computes or orders by, such as an
   average delay, is flagged as the agent's choice: no certified measure covers it. The first and

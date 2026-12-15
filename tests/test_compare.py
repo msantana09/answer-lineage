@@ -179,27 +179,118 @@ def test_a_cited_reply_that_does_not_hold_the_query_s_values_is_flagged() -> Non
     )
 
 
-def test_a_cited_split_is_flagged_for_naming_no_value_to_look_for() -> None:
-    operator = Answered(
+@pytest.mark.parametrize(
+    ("column", "reply", "flags"),
+    [
+        (
+            "Operating_Airline",
+            "The company that actually flew the plane",
+            (
+                "The agent cites the asker for this, but it names no value to look for in the "
+                "reply 'The company that actually flew the plane'.",
+            ),
+        ),
+        (
+            "Marketing_Airline_Network",
+            "The brand on the ticket (regional partners count under American, United, Delta, etc.)",
+            (),
+        ),
+        # "Airport" lists Origin, Dest and more, so naming it does not pick Dest.
+        (
+            "Dest",
+            "Highest cancellation rate at the departure airport",
+            (
+                "The agent cites the asker for this, but it names no value to look for in the "
+                "reply 'Highest cancellation rate at the departure airport'.",
+            ),
+        ),
+    ],
+)
+def test_a_cited_split_is_confirmed_when_the_reply_names_its_glossary_term(
+    column: str, reply: str, flags: tuple[str, ...]
+) -> None:
+    airline = Answered(
         question_id="q2",
         question='By "airline", the brand or the company that flew the plane?',
-        reply="The company that actually flew the plane",
+        reply=reply,
     )
-    sql = (
-        f"SELECT Operating_Airline, {ON_TIME} FROM flights WHERE {IN_SUMMER} "
-        "GROUP BY Operating_Airline"
-    )
+    sql = f"SELECT {column}, {ON_TIME} FROM flights WHERE {IN_SUMMER} GROUP BY {column}"
     citations = (
         Citation(question_id="q1", columns=("FlightDate",)),
-        Citation(question_id="q2", columns=("Operating_Airline",)),
+        Citation(question_id="q2", columns=(column,)),
     )
-    split = compared(sql, citations=citations, answered=(SUMMER, operator)).assumptions[-1]
+    split = compared(sql, citations=citations, answered=(SUMMER, airline)).assumptions[-1]
 
-    assert (split.part, split.tag) == ("grouping", "you said, not confirmed")
-    assert split.flags == (
-        "The agent cites the asker for this, but it names no value to look for in the reply "
-        "'The company that actually flew the plane'.",
+    assert (split.part, split.tag, split.flags) == (
+        "grouping",
+        "you said" if not flags else "you said, not confirmed",
+        flags,
     )
+
+
+RUN_5_SQL = """
+SELECT Marketing_Airline_Network AS brand, COUNT(*) AS scheduled, COUNT(ArrDel15) AS completed, ROUND(100*AVG(ArrDel15),1) AS late_pct, ROUND(AVG(ArrDelay),1) AS avg_arr_delay, ROUND(AVG(DepDelay),1) AS avg_dep_delay, ROUND(100*AVG(DepDel15),1) AS dep_late_pct, ROUND(100*AVG(Cancelled),1) AS cancelled_pct
+FROM flights
+WHERE OriginCityMarketID = '30977' AND FlightDate BETWEEN '2025-12-01' AND '2026-02-28'
+GROUP BY 1
+ORDER BY late_pct DESC
+"""  # noqa: E501
+BRAND = Answered(
+    question_id="q1",
+    question=(
+        'When you say "airline", do you mean the name the ticket was sold under, or the company '
+        "that actually flew the plane? The worst one differs: regional carriers fly many flights "
+        "for American, United and Delta."
+    ),
+    reply="The brand on the ticket (regional partners count under American, United, Delta, etc.)",
+)
+
+
+def brand_compared(sql: str) -> Comparison:
+    return compared(
+        sql,
+        measure=None,
+        citations=(Citation(question_id="q1", columns=("flights.Marketing_Airline_Network",)),),
+        answered=(BRAND,),
+        question="Which airline had the worst delays out of Chicago last winter?",
+    )
+
+
+def test_a_grouping_by_select_list_position_groups_by_that_expression() -> None:
+    # Run 5: GROUP BY 1 was read as a grouping on no column, and the brand citation as unused.
+    comparison = brand_compared(RUN_5_SQL)
+    grouping = next(a for a in comparison.assumptions if a.part == "grouping")
+
+    assert (grouping.sql, grouping.columns, grouping.tag, grouping.flags) == (
+        "Marketing_Airline_Network",
+        ("Marketing_Airline_Network",),
+        "you said",
+        (),
+    )
+    assert not any("no condition of the query rests on them" in f for f in comparison.flags)
+    assert comparison.flag_count == 6
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A select-list alias no source holds names the aliased expression.
+        "SELECT Marketing_Airline_Network AS brand, COUNT(*) AS scheduled FROM flights "
+        "GROUP BY brand",
+        # A name a source holds is that column, even when an alias also names it.
+        "SELECT Operating_Airline AS Marketing_Airline_Network, COUNT(*) AS scheduled "
+        "FROM flights GROUP BY Marketing_Airline_Network",
+        # A column a CTE writes under another name reads the column it renames.
+        "WITH t AS (SELECT Marketing_Airline_Network AS brand FROM flights) "
+        "SELECT brand, COUNT(*) AS scheduled FROM t GROUP BY brand",
+    ],
+)
+def test_a_grouping_rests_on_the_column_it_groups_by(sql: str) -> None:
+    comparison = brand_compared(sql)
+    grouping = next(a for a in comparison.assumptions if a.part == "grouping")
+
+    assert (grouping.columns, grouping.tag) == (("Marketing_Airline_Network",), "you said")
+    assert comparison.flags == ()
 
 
 @pytest.mark.parametrize(

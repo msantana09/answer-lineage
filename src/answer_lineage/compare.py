@@ -16,9 +16,21 @@ Each assumption gets one tag:
   or the first or last day of a named month, or of a named year when no month is named. Only a
   condition that keeps values in (=, IN, BETWEEN, <, <=, >, >=) is credited so. Other values
   found in the question stay the agent's choice: "at LGA" does not say whether the flights
-  leave or reach LGA.
+  leave or reach LGA. A grouping on one column holds no value to find; it is the asker's when
+  the cited reply names, as whole words in any case, a glossary term that lists that column
+  alone. A term's name in parentheses is another name for it: "the brand on the ticket" names
+  "Brand (marketing airline)" and so Marketing_Airline_Network. A term listing several columns
+  picks none of them: "the airport" says neither Origin nor Dest.
 - `you said, not confirmed`: cited, but some value is not found in the reply; flagged.
 - `agent's choice`: nothing certified or cited backs it.
+
+A condition or grouping rests on the table columns it reads: one a subquery or CTE writes under
+another name, as a column or a value of each row, is the columns it is written from, so a citation
+of Marketing_Airline_Network covers `GROUP BY brand` over `SELECT Marketing_Airline_Network AS
+brand`; one written as an aggregate or a window function is a value of its own. A GROUP BY item is
+read as Databricks reads it: an integer n is the n-th select-list expression, and an unqualified
+name that no FROM or JOIN source holds is the select-list expression that alias names; a name a
+source holds is its column, even when an alias also names it.
 
 Every rate in the query's select lists and ORDER BYs (see below) is read, outermost select first,
 in the forms a rate is written in: an average of a 0/1 indicator (`AVG(CASE WHEN c THEN 1 ELSE 0
@@ -250,20 +262,18 @@ def compare(
         dates=date_columns,
         texts=_text_columns(schema),
     )
+    term_words: dict[str, set[str]] = {}
+    sole_words: dict[str, set[str]] = {}
+    for term in glossary.terms:
+        for column in term.columns:
+            term_words.setdefault(_bare(column).lower(), set()).update(_term_names(term.name))
+            if len(term.columns) == 1:
+                sole_words.setdefault(_bare(column).lower(), set()).update(_term_names(term.name))
     flag_words = {
-        column: tuple(
-            sorted(
-                {column}
-                | {
-                    term.name.lower()
-                    for term in glossary.terms
-                    if any(_bare(c).lower() == column for c in term.columns)
-                }
-            )
-        )
-        for column in flag_columns
+        column: tuple(sorted({column} | term_words.get(column, set()))) for column in flag_columns
     }
-    reader = _Reader(replies, citations, question, date_columns, flag_words)
+    group_words = {column: tuple(sorted(names)) for column, names in sole_words.items()}
+    reader = _Reader(replies, citations, question, date_columns, flag_words, group_words)
     flags: list[str] = []
     assumptions: list[Assumption] = []
 
@@ -373,7 +383,8 @@ def compare(
         group = select.args.get("group")
         if group is not None:
             for expression in group.expressions:
-                assumptions.append(reader.assumption("grouping", expression))
+                grouped = _grouped(select, expression, schema)
+                assumptions.append(reader.assumption("grouping", grouped))
 
     for call in extract_calls(tree, schema, profile).calls:
         if call.kind == "join":
@@ -668,6 +679,48 @@ def _sources(select: exp.Select) -> list[tuple[str, exp.Expr | None]]:
         else:
             sources.append((alias, node))
     return sources
+
+
+def _grouped(select: exp.Select, item: exp.Expr, schema: Schema) -> exp.Expr:
+    """What a GROUP BY item of `select` groups by, as Databricks reads it: an integer n the n-th
+    select-list expression; an unqualified name that no FROM or JOIN source holds (see `_held`)
+    the select-list expression that one alias names; anything else the item as written. A name a
+    source holds is that source's column even when an alias also names it."""
+    if isinstance(item, exp.Literal) and item.is_int:
+        position = int(item.this)
+        if 1 <= position <= len(select.expressions):
+            return select.expressions[position - 1].unalias()
+        return item
+    if isinstance(item, exp.Column) and not item.table and not _held(select, item.name, schema):
+        named = [
+            e
+            for e in select.expressions
+            if isinstance(e, exp.Alias) and e.alias.lower() == item.name.lower()
+        ]
+        if len(named) == 1:
+            return named[0].unalias()
+    return item
+
+
+def _held(select: exp.Select, name: str, schema: Schema) -> bool:
+    """Whether a FROM or JOIN source of `select` holds a column of this name: a table whose
+    schema lists it, or a subquery or CTE that writes it or passes it on with `*`. A table the
+    schema lacks, or a source that is neither a table nor a select, is taken to hold it."""
+    tables = {table.alias_or_name.lower(): table.name for table in _tables(select)}
+    for alias, source in _sources(select):
+        if source is None:
+            table = schema.table_name(tables.get(alias, alias))
+            if table is None or schema.column_name(table, name) is not None:
+                return True
+        elif not isinstance(source, exp.Select):
+            return True
+        elif any(e.alias_or_name.lower() == name.lower() for e in source.expressions):
+            return True
+        elif any(isinstance(e, exp.Star) for e in source.expressions) and _held(
+            source, name, schema
+        ):
+            return True
+    return False
 
 
 def _is_column_of(expression: exp.Expr, names: set[str]) -> TypeGuard[exp.Column]:
@@ -1168,6 +1221,7 @@ class _Reader:
         question: str,
         date_columns: set[str],
         flag_words: Mapping[str, tuple[str, ...]],
+        group_words: Mapping[str, tuple[str, ...]],
     ) -> None:
         self.replies = replies
         self.citations = list(citations)
@@ -1175,13 +1229,18 @@ class _Reader:
         self.date_columns = date_columns
         self.flag_words = flag_words
         """The words a reply names each 0/1 column by: its name and its glossary terms'."""
+        self.group_words = group_words
+        """The words a reply picks each column by: the names of the glossary terms that list it
+        alone (see `_term_names`)."""
         self.used: set[int] = set()
 
     def assumption(self, part: Part, expression: exp.Expr) -> Assumption:
-        """Tag a condition. When more than one citation rests on its columns, each of its ANDed
+        """Tag a condition, or a grouping. It rests on the table columns it reads (see
+        `_read_columns`). When more than one citation rests on its columns, each of its ANDed
         terms is confirmed against the replies cited for that term's columns, or the first
-        citation's when none is."""
-        columns = _columns(expression)
+        citation's when none is. A grouping on one column is also confirmed by a reply that
+        names a glossary term listing that column alone (see `_grouping_said`)."""
+        columns = _read_columns(expression)
         sql = _text(expression)
         cited = [
             (index, citation)
@@ -1194,11 +1253,14 @@ class _Reader:
             failed = None
             failed_term = expression
             for term in _terms(expression) if len(cited) > 1 else [expression]:
-                term_columns = {column.lower() for column in _columns(term)}
+                term_columns = {column.lower() for column in _read_columns(term)}
                 covering = [c for _, c in cited if _cited(c) & term_columns] or [first]
                 if not any(
                     (reply := self.replies.get(c.question_id)) is not None
-                    and _confirmed(term, reply, self.flag_words)
+                    and (
+                        _confirmed(term, reply, self.flag_words)
+                        or (part == "grouping" and _grouping_said(term, reply, self.group_words))
+                    )
                     for c in covering
                 ):
                     failed, failed_term = covering[0], term
@@ -1244,6 +1306,55 @@ class _Reader:
 def _cited(citation: Citation) -> set[str]:
     """The bare, lowercased columns a citation names."""
     return {_bare(column).lower() for column in citation.columns}
+
+
+def _read_columns(expression: exp.Expr) -> tuple[str, ...]:
+    """The table columns an expression reads, by name: a column that a subquery or CTE writes as
+    another column is that column, and one it writes as a value of each row is the columns that
+    value reads (see `_written`), so `brand` read from `SELECT Marketing_Airline_Network AS brand`
+    reads Marketing_Airline_Network. A column written as an aggregate or a window function
+    (`COUNT(*) AS departures`) is a value of its own, read by its name, as is a column whose
+    source cannot be told apart."""
+    names: set[str] = set()
+    for column in expression.find_all(exp.Column):
+        written = _written(column)
+        if isinstance(written, exp.Column):
+            names.add(written.name)
+        elif written is None or written.find(exp.AggFunc, exp.Window) is not None:
+            names.add(column.name)
+        else:
+            names.update(_read_columns(written) or (column.name,))
+    return tuple(sorted(names))
+
+
+_ALSO_NAMED = re.compile(r"(.+?)\s*\((.+)\)")
+
+
+def _term_names(name: str) -> tuple[str, ...]:
+    """The lowercased names a glossary term goes by: its name, or, for a name with a
+    parenthetical, the words before it and the words in it, each on its own ("Brand (marketing
+    airline)" goes by "brand" and "marketing airline")."""
+    also = _ALSO_NAMED.fullmatch(name.strip())
+    names = also.groups() if also else (name,)
+    return tuple(part.strip().lower() for part in names)
+
+
+def _grouping_said(
+    expression: exp.Expr, reply: str, group_words: Mapping[str, tuple[str, ...]]
+) -> bool:
+    """Whether a reply picks what a grouping on one column groups by: it names, as whole words
+    and in any case, one of the names of a glossary term that lists that column alone (see
+    `_term_names`, `group_words`). A grouping on anything but one column is never said so."""
+    if not isinstance(expression, exp.Column):
+        return False
+    written = _written(expression)
+    if not isinstance(written, exp.Column):
+        return False
+    words = reply.lower()
+    return any(
+        re.search(rf"\b{re.escape(name)}\b", words)
+        for name in group_words.get(written.name.lower(), ())
+    )
 
 
 def _confirmed(expression: exp.Expr, reply: str, flag_words: Mapping[str, tuple[str, ...]]) -> bool:
