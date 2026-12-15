@@ -665,7 +665,6 @@ def _sources(select: exp.Select) -> list[tuple[str, exp.Expr | None]]:
     """A select's FROM and JOIN sources, each by the lowercased name its columns are qualified
     with: None for a table, the select of a subquery or CTE, or the source itself when it is
     neither (a set operation, VALUES)."""
-    ctes = {cte.alias_or_name.lower(): cte.this for cte in select.root().find_all(exp.CTE)}
     from_ = select.args.get("from_") or select.args.get("from")
     nodes = [] if from_ is None else [from_.this]
     nodes += [join.this for join in select.args.get("joins") or []]
@@ -673,7 +672,7 @@ def _sources(select: exp.Select) -> list[tuple[str, exp.Expr | None]]:
     for node in nodes:
         alias = node.alias_or_name.lower()
         if isinstance(node, exp.Table):
-            sources.append((alias, ctes.get(node.name.lower())))
+            sources.append((alias, _cte_read(node)))
         elif isinstance(node, exp.Subquery):
             sources.append((alias, node.this))
         else:
@@ -1132,18 +1131,27 @@ def _outer_select(tree: exp.Query) -> exp.Select:
     return select
 
 
+def _cte_read(table: exp.Table) -> exp.Expr | None:
+    """The body of the CTE a table reference reads, or None when it reads a table. Inside a CTE's
+    own body its name is the table it shadows (`WITH flights AS (SELECT * FROM flights ...)`)."""
+    name = table.name.lower()
+    for cte in table.root().find_all(exp.CTE):
+        if cte.alias_or_name.lower() == name and table.find_ancestor(exp.CTE) is not cte:
+            return cte.this
+    return None
+
+
 def _reading_chain(select: exp.Select) -> list[exp.Select]:
     """The select and, through its FROM, each subquery or CTE whose rows it reads: their filters
     narrow the same rows."""
     chain = [select]
-    ctes = {cte.alias_or_name.lower(): cte.this for cte in select.root().find_all(exp.CTE)}
     source = select.args.get("from_") or select.args.get("from")
     while source is not None:
         inner = source.this
         if isinstance(inner, exp.Subquery) and isinstance(inner.this, exp.Select):
             nested = inner.this
-        elif isinstance(inner, exp.Table) and inner.name.lower() in ctes:
-            nested = ctes[inner.name.lower()]
+        elif isinstance(inner, exp.Table) and (cte := _cte_read(inner)) is not None:
+            nested = cte
             if not isinstance(nested, exp.Select):
                 break
         else:

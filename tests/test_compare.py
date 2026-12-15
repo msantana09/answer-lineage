@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,22 @@ def test_the_certified_rate_over_the_asker_s_months_has_no_flag() -> None:
 
     assert tags(comparison) == [("rate: on top", "certified"), ("period", "you said")]
     assert comparison.flag_count == 0
+
+
+def test_a_cte_named_after_the_table_it_narrows_reads_that_table() -> None:
+    """Inside its own body a CTE's name is the table it shadows; reading it as the CTE again
+    looped forever and the final answer never returned."""
+    sql = (
+        f"WITH flights AS (SELECT * FROM flights WHERE {IN_SUMMER}) "
+        f"SELECT {ON_TIME} AS on_time FROM flights"
+    )
+    done: list[Comparison] = []
+    worker = threading.Thread(target=lambda: done.append(compared(sql)), daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+
+    assert done, "compare did not return"
+    assert tags(done[0]) == [("rate: on top", "certified"), ("period", "you said")]
 
 
 @pytest.mark.parametrize(
