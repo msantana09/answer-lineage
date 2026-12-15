@@ -739,6 +739,7 @@ class _Reader:
             self.used.update(index for index, _ in cited)
             first = cited[0][1]
             failed = None
+            failed_term = expression
             for term in _terms(expression) if len(cited) > 1 else [expression]:
                 term_columns = {column.lower() for column in _columns(term)}
                 covering = [c for _, c in cited if _cited(c) & term_columns] or [first]
@@ -747,7 +748,7 @@ class _Reader:
                     and _confirmed(term, reply, self.flag_words)
                     for c in covering
                 ):
-                    failed = covering[0]
+                    failed, failed_term = covering[0], term
                     break
             if failed is None:
                 return Assumption(
@@ -758,11 +759,12 @@ class _Reader:
                     question_id=first.question_id,
                 )
             reply = self.replies.get(failed.question_id)
-            reason = (
-                f"no answered question {failed.question_id} in this run"
-                if reply is None
-                else f"not every value it compares with is in the reply {reply!r}"
-            )
+            if reply is None:
+                reason = f"no answered question {failed.question_id} in this run"
+            elif next(failed_term.find_all(exp.Literal), None) is None:
+                reason = f"it names no value to look for in the reply {reply!r}"
+            else:
+                reason = f"not every value it compares with is in the reply {reply!r}"
             return Assumption(
                 part=part,
                 sql=sql,

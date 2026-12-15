@@ -177,6 +177,29 @@ def test_a_cited_reply_that_does_not_hold_the_query_s_values_is_flagged() -> Non
     )
 
 
+def test_a_cited_split_is_flagged_for_naming_no_value_to_look_for() -> None:
+    operator = Answered(
+        question_id="q2",
+        question='By "airline", the brand or the company that flew the plane?',
+        reply="The company that actually flew the plane",
+    )
+    sql = (
+        f"SELECT Operating_Airline, {ON_TIME} FROM flights WHERE {IN_SUMMER} "
+        "GROUP BY Operating_Airline"
+    )
+    citations = (
+        Citation(question_id="q1", columns=("FlightDate",)),
+        Citation(question_id="q2", columns=("Operating_Airline",)),
+    )
+    split = compared(sql, citations=citations, answered=(SUMMER, operator)).assumptions[-1]
+
+    assert (split.part, split.tag) == ("grouping", "you said, not confirmed")
+    assert split.flags == (
+        "The agent cites the asker for this, but it names no value to look for in the reply "
+        "'The company that actually flew the plane'.",
+    )
+
+
 @pytest.mark.parametrize(
     ("condition", "column", "confirmed"),
     [
