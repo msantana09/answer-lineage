@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Protocol
 from urllib.parse import unquote
+from uuid import uuid4
 
 import anyio.to_thread
 import uvicorn
@@ -58,7 +59,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from answer_lineage.app import Ui
-from answer_lineage.asking import Questions, Reply, ReplyRefused
+from answer_lineage.asking import Question, Questions, Reply, ReplyRefused
 from answer_lineage.calls import Refused, Schema, check_statement, executed_sql
 from answer_lineage.compare import Answered, Citation, compare
 from answer_lineage.glossary import Entry, Glossary, load_glossary, search
@@ -420,27 +421,33 @@ class Gate:
     async def ask(
         self, question: str, options: tuple[str, ...], agent: str, run_id: str
     ) -> tuple[str, Reply]:
-        """Wait for the asker's reply to a question; return the question's id and the reply. The
-        question, its options and the reply are appended to the receipt log once the reply
+        """Wait for the asker's reply to a question; return the question's id and the reply.
+
+        The question and its options are appended to the receipt log as `asked` before the wait,
+        so a question that never gets a reply (its run stopped, the gate restarted) stays on
+        record; the question, its options and the reply are appended as `ask` once the reply
         comes."""
-        asked_at = datetime.now(UTC).isoformat()
-        question_id, reply = await self.questions.ask(question, options, agent, run_id)
+        asked = Question(
+            id=uuid4().hex,
+            run_id=run_id,
+            agent=agent,
+            question=question,
+            options=options,
+            asked_at=datetime.now(UTC).isoformat(),
+        )
+        posed = {
+            "question_id": asked.id,
+            "question": question,
+            "options": list(options),
+            "asked_at": asked.asked_at,
+        }
+        self._record("asked", agent, run_id, posed)
+        reply = await self.questions.ask(asked)
         self.answered.setdefault(run_id, []).append(
-            Answered(question_id=question_id, question=question, reply=reply.words)
+            Answered(question_id=asked.id, question=question, reply=reply.words)
         )
-        self._record(
-            "ask",
-            agent,
-            run_id,
-            {
-                "question_id": question_id,
-                "question": question,
-                "options": list(options),
-                "asked_at": asked_at,
-                "reply": reply.model_dump(mode="json"),
-            },
-        )
-        return question_id, reply
+        self._record("ask", agent, run_id, {**posed, "reply": reply.model_dump(mode="json")})
+        return asked.id, reply
 
     def lookup(self, subject: str, agent: str, run_id: str) -> LookupAnswer:
         """What the ledger holds about `subject`; the lookup, with the rows as the agent is sent
@@ -468,11 +475,17 @@ class Gate:
 
         The warehouse runs the executed SQL, never the agent's text. The answer's receipt and the
         rows as the agent is sent them, inside the untrusted-data envelope, are appended to the
-        receipt log.
+        receipt log; a refused or failed query is appended as `error`, with the error's
+        text.
         """
-        tree = self._checked(sql)
-        receipt = build_receipt(question, sql.strip(), tree, self.schema, self.ledger)
-        records = self._run(tree)
+        try:
+            tree = self._checked(sql)
+            receipt = build_receipt(question, sql.strip(), tree, self.schema, self.ledger)
+            records = self._run(tree)
+        except Exception as error:
+            fields = {"question": question, "sql": sql.strip()}
+            self._record_error("run_query", agent, run_id, fields, error)
+            raise
         answer = envelope(records)
         self._record(
             "query",
@@ -506,8 +519,42 @@ class Gate:
         written answer's numbers are checked against the result, a number that misses it against
         the results of the run's earlier queries, and the query's assumptions
         compared with the certified measures its rates count or name and the asker's replies it
-        cites. A later answer in the same run replaces this one; both stay in the log.
+        cites. A later answer in the same run replaces this one; both stay in the log. A refused
+        or failed answer is appended as `error`, with the error's text, and so is one
+        whose call carries no question (`question` empty).
         """
+        try:
+            final, fields = self._checked_answer(
+                sql, text, measure, based_on, question, run_id, declined
+            )
+        except Exception as error:
+            written = {
+                "question": question or None,
+                "sql": sql.strip(),
+                "text": text,
+                "measure": measure,
+                "declined": declined,
+                "based_on": [citation.model_dump(mode="json") for citation in based_on],
+            }
+            self._record_error("answer", agent, run_id, written, error)
+            raise
+        self._record("answer", agent, run_id, fields)
+        return final
+
+    def _checked_answer(
+        self,
+        sql: str,
+        text: str,
+        measure: str | None,
+        based_on: Sequence[Citation],
+        question: str,
+        run_id: str,
+        declined: bool,
+    ) -> tuple[FinalAnswer, dict[str, Any]]:
+        """Check and run an answer as `answer` describes; return it and its receipt line's
+        fields."""
+        if not question:
+            raise ToolError(f"refused: the call carries no question (the {QUESTION_HEADER} header)")
         blank = _BLANK.search(text)
         if blank is not None:
             raise ToolError(
@@ -557,24 +604,19 @@ class Gate:
         prose = check_prose(
             text, records, question, [asked.reply for asked in answered], definition, sql, earlier
         )
-        self._record(
-            "answer",
-            agent,
-            run_id,
-            {
-                "question": question,
-                "sql": sql.strip(),
-                "text": text,
-                "measure": measure,
-                "declined": declined,
-                "based_on": [citation.model_dump(mode="json") for citation in based_on],
-                "row_count": len(records),
-                "answer": rows,
-                "prose": [number.model_dump(mode="json") for number in prose],
-                "comparison": comparison.model_dump(mode="json"),
-            },
-        )
-        return FinalAnswer(answer=rows, row_count=len(records))
+        fields = {
+            "question": question,
+            "sql": sql.strip(),
+            "text": text,
+            "measure": measure,
+            "declined": declined,
+            "based_on": [citation.model_dump(mode="json") for citation in based_on],
+            "row_count": len(records),
+            "answer": rows,
+            "prose": [number.model_dump(mode="json") for number in prose],
+            "comparison": comparison.model_dump(mode="json"),
+        }
+        return FinalAnswer(answer=rows, row_count=len(records)), fields
 
     def reference(self, question_id: str, sql: str) -> str:
         """Check and run a question's reference query as `run_query` does; raise `ToolError` when
@@ -597,12 +639,16 @@ class Gate:
         return json.dumps(line, ensure_ascii=False, default=json_text) + "\n"
 
     def run_lines(self, run_id: str) -> list[dict[str, Any]]:
-        """The receipt log's lines for one run, in the order they were written."""
+        """The receipt log's lines for one run, in the order they were written, less each `asked`
+        line whose question got its reply: the `ask` line records it whole."""
         if not self.receipt_log.exists():
             return []
         with self.receipt_log.open(encoding="utf-8") as log:
-            lines = (json.loads(text) for text in log)
-            return [line for line in lines if line.get("run_id") == run_id]
+            lines = [line for text in log if (line := json.loads(text)).get("run_id") == run_id]
+        replied = {line["question_id"] for line in lines if line["kind"] == "ask"}
+        return [
+            line for line in lines if line["kind"] != "asked" or line["question_id"] not in replied
+        ]
 
     def _checked(self, sql: str) -> exp.Query:
         try:
@@ -623,9 +669,15 @@ class Gate:
                 f"the answer has {repeated}; give each output column its own name"
             ) from None
 
+    def _record_error(
+        self, tool: str, agent: str, run_id: str, fields: Mapping[str, Any], error: Exception
+    ) -> None:
+        """Append a call the gate refused or that failed as `error`: the tool, what the agent
+        sent, and the error's text."""
+        self._record("error", agent, run_id, {"tool": tool, **fields, "error": str(error)})
+
     def _record(self, kind: str, agent: str, run_id: str, fields: Mapping[str, Any]) -> None:
-        """Append one lookup, search or query to the receipt log, with its agent, run id and
-        time."""
+        """Append one receipt line to the receipt log, with its agent, run id and time."""
         line = {
             "kind": kind,
             "agent": agent,
@@ -694,12 +746,10 @@ def _run_id(ctx: Context) -> str:
 
 
 def _asked_question(ctx: Context) -> str:
-    """The question the run answers, from its question header; raise `ToolError` without one,
-    since an answer is checked against the question it answers."""
-    question = unquote((ctx.headers or {}).get(QUESTION_HEADER, "")).strip()
-    if not question:
-        raise ToolError(f"refused: the call carries no question (the {QUESTION_HEADER} header)")
-    return question
+    """The question the run answers, from its question header; empty without one, which
+    `Gate.answer` refuses and records, since an answer is checked against the question it
+    answers."""
+    return unquote((ctx.headers or {}).get(QUESTION_HEADER, "")).strip()
 
 
 def _agent() -> str:

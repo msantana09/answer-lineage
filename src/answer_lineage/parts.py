@@ -529,6 +529,7 @@ def step_summary(
 
 
 _SAME_QUERY = '<p class="note">Same query as the final answer.</p>'
+_REFUSED = "refused: "
 
 
 def _step(
@@ -604,6 +605,29 @@ def _step(
             detail += _dk("Choices offered") + f'<ol class="ch">{options}</ol>'
         if picked is None:
             detail += _dk(own) + reply
+        return summary, detail
+    if kind == "asked":
+        question = escape(line["question"])
+        asked = f"Asked you “{question}”" if voice == "asker" else f"Asked “{question}”"
+        detail = _dk(f"{name} asked") + question
+        if line["options"]:
+            options = "".join(f"<li>{escape(option)}</li>" for option in line["options"])
+            detail += _dk("Choices offered") + f'<ol class="ch">{options}</ol>'
+        return f"{asked}; no reply came", detail
+    if kind == "error":
+        tool, error = line["tool"], line["error"]
+        noun = {"run_query": "a query", "answer": "an answer"}[tool]
+        if error.startswith(_REFUSED):
+            summary = f"Tried {noun} the gate refused: {escape(error.removeprefix(_REFUSED))}"
+        else:
+            summary = f"Tried {noun} that failed"
+        detail = ""
+        if tool == "run_query" and line["question"]:
+            detail += _dk("Purpose") + escape(line["question"])
+        if tool == "answer":
+            detail += _dk("Written answer") + escape(line["text"])
+        detail += _dk("Query") + sql_html(line["sql"])
+        detail += _dk("What the gate said") + f"<pre>{escape(error)}</pre>"
         return summary, detail
     if kind == "answer":
         rows = _count(line["row_count"], "row")

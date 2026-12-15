@@ -6,8 +6,6 @@ through the gate, so the agent can neither write nor reword it.
 """
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from uuid import uuid4
 
 import anyio
 from pydantic import BaseModel, ConfigDict
@@ -55,20 +53,9 @@ class Questions:
     def __init__(self) -> None:
         self._waiting: dict[str, _Waiting] = {}
 
-    async def ask(
-        self, question: str, options: tuple[str, ...], agent: str, run_id: str
-    ) -> tuple[str, Reply]:
-        """Wait for the asker's reply to `question`, for as long as it takes; return the
-        question's id and the reply. A call cancelled while waiting takes its question off the
-        list."""
-        asked = Question(
-            id=uuid4().hex,
-            run_id=run_id,
-            agent=agent,
-            question=question,
-            options=options,
-            asked_at=datetime.now(UTC).isoformat(),
-        )
+    async def ask(self, asked: Question) -> Reply:
+        """Wait for the asker's reply to `asked`, for as long as it takes, and return it. A call
+        cancelled while waiting takes its question off the list."""
         waiting = _Waiting(asked)
         self._waiting[asked.id] = waiting
         try:
@@ -77,7 +64,7 @@ class Questions:
             del self._waiting[asked.id]
         if waiting.reply is None:
             raise RuntimeError("a question was answered without a reply")
-        return asked.id, waiting.reply
+        return waiting.reply
 
     def waiting(self) -> list[Question]:
         return [waiting.question for waiting in self._waiting.values()]

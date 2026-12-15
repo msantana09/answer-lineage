@@ -53,7 +53,7 @@ Highlighted numbers were found in the final query's result; a dotted one was not
   the run computed is noted instead.
 - **Two views** come from the gate's log: the asker's (the answer and what it assumes) and the
   reviewer's (the same, plus the flags, the final query and every search, question and query the
-  agent made).
+  agent made, including the ones the gate refused and the questions that got no reply).
 
 ## The dataset
 
@@ -114,9 +114,12 @@ PYTHONPATH=src uv run --env-file .env python -m answer_lineage.gate
 ```
 
 The gate serves `search_glossary`, `lookup`, `ask`, `run_query` and `answer` to agents holding its
-tokens, and appends every call, with the rows the agent saw, to a log outside the checkout. It
-listens on `ANSWER_LINEAGE_GATE_BIND`; keep that 127.0.0.1, since the browser pages take no
-token.
+tokens, and appends every call, with the rows the agent saw, to a log outside the checkout. A
+query or answer it refuses or that fails is logged with the error, and a question to the asker is
+logged when it is asked, so one that never gets a reply stays on record. Only a call the server
+turns away before the gate sees it is not logged: one without the run's id, or with arguments the
+tool does not take. It listens on `ANSWER_LINEAGE_GATE_BIND`; keep that 127.0.0.1, since the
+browser pages take no token.
 
 ### 5. Ask in a browser
 

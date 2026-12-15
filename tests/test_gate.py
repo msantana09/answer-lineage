@@ -272,7 +272,7 @@ async def test_a_long_query_leaves_the_gate_free_for_other_requests(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_a_refused_statement_runs_nothing_and_a_failed_one_quotes_values_enveloped(
+async def test_a_refused_and_a_failed_query_are_recorded_and_only_the_failed_one_ran(
     tmp_path: Path,
 ):
     engine = RecordingEngine(fails=lambda sql: True)
@@ -286,7 +286,37 @@ async def test_a_refused_statement_runs_nothing_and_a_failed_one_quotes_values_e
     assert refused.is_error and "refused: only a SELECT is allowed, not DELETE" in text(refused)
     assert failed.is_error and only_enveloped(text(failed), DATASET_VALUE)
     assert len(engine.statements) == 1
-    assert not (tmp_path / "receipts.jsonl").exists()
+    refused_line, failed_line = log_lines(tmp_path)
+    for line, result, sql, question in [
+        (refused_line, refused, "DELETE FROM flights", "x"),
+        (failed_line, failed, BY_YEAR.strip(), "by year"),
+    ]:
+        assert (line["kind"], line["tool"], line["agent"], line["run_id"]) == (
+            "error",
+            "run_query",
+            "claude",
+            "run-1",
+        )
+        assert (line["sql"], line["question"]) == (sql, question)
+        assert line["error"].startswith(("refused: ", "the query failed:"))
+        assert text(result).endswith(line["error"])
+
+
+@pytest.mark.anyio
+async def test_a_question_that_never_gets_a_reply_stays_on_record_as_asked(tmp_path: Path):
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        asker(url) as http,
+    ):
+        async with agent(url, CODEX) as client, anyio.create_task_group() as tasks:
+            tasks.start_soon(client.call_tool, "ask", SUMMER)
+            question = await waiting_question(http)
+            # Read while the question still waits; the reply only lets the server shut down.
+            (line,) = log_lines(tmp_path)
+            await http.post(f"/questions/{question['id']}", json={"option": 1})
+            assert (line["kind"], line["agent"], line["run_id"]) == ("asked", "codex", "run-1")
+            assert (line["question_id"], line["asked_at"]) == (question["id"], question["asked_at"])
+            assert (line["question"], line["options"]) == (SUMMER["question"], SUMMER["options"])
 
 
 @pytest.mark.anyio
@@ -430,12 +460,13 @@ async def test_a_question_waits_for_the_askers_reply_and_is_recorded(
     # the id that answer's based_on cites.
     assert structured(answer) == {"question_id": question["id"], **expected}
     assert text(answer) == f"Question {question['id']}: {told}"
-    (line,) = log_lines(tmp_path)
+    asked, line = log_lines(tmp_path)
+    assert (asked["kind"], asked["question_id"]) == ("asked", question["id"])
     assert (line["kind"], line["agent"], line["run_id"]) == ("ask", "codex", "run-1")
     assert line["question_id"] == question["id"]
     assert (line["question"], line["options"]) == (SUMMER["question"], SUMMER["options"])
     assert line["reply"] == expected
-    assert line["asked_at"] <= line["at"]
+    assert asked["asked_at"] == line["asked_at"] <= line["at"]
 
 
 @pytest.mark.anyio
@@ -493,7 +524,7 @@ async def test_only_the_asker_replies_and_only_with_one_of_the_options_or_words(
         "option": 1,
         "words": "June to August",
     }
-    assert [line["kind"] for line in log_lines(tmp_path)] == ["ask"]
+    assert [line["kind"] for line in log_lines(tmp_path)] == ["asked", "ask"]
 
 
 @pytest.mark.anyio
@@ -941,6 +972,19 @@ async def test_an_answer_that_cannot_be_checked_is_refused_and_runs_nothing(
 
     assert result.is_error and refusal in text(result)
     assert engine.statements == []
+    (line,) = log_lines(tmp_path)
+    assert (line["kind"], line["tool"], line["agent"], line["run_id"]) == (
+        "error",
+        "answer",
+        "claude",
+        "run-1",
+    )
+    assert (line["sql"], line["text"], line["question"]) == (
+        ON_TIME_SQL.strip(),
+        arguments["text"],
+        question,
+    )
+    assert line["error"].startswith(refusal) and text(result).endswith(line["error"])
 
 
 @pytest.mark.anyio

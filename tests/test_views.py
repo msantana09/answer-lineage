@@ -7,7 +7,7 @@ import pytest
 
 from answer_lineage.glossary import Glossary, load_glossary
 from answer_lineage.ledger import load_schema
-from answer_lineage.parts import answer_text_html
+from answer_lineage.parts import answer_text_html, step_summary
 from answer_lineage.receipt import envelope
 from answer_lineage.views import asker_view, reviewer_view
 
@@ -276,6 +276,9 @@ def test_every_value_from_a_person_an_agent_or_the_dataset_is_escaped(
             "receipt": {"question": HOSTILE, "sql": HOSTILE},
         },
         ask(words=HOSTILE, question=HOSTILE, options=[HOSTILE], run_id=HOSTILE),
+        error(run_id=HOSTILE, question=HOSTILE, sql=HOSTILE, error=f"refused: {HOSTILE}"),
+        error(run_id=HOSTILE, tool="answer", text=HOSTILE, sql=HOSTILE, error=HOSTILE),
+        unanswered(run_id=HOSTILE, question=HOSTILE, options=[HOSTILE]),
         answer(
             run_id=HOSTILE,
             question=HOSTILE,
@@ -342,3 +345,39 @@ def test_the_answer_shows_its_formatting_with_each_number_still_marked() -> None
     assert '<td><button type="button" class="n" data-num="2"' in html
     assert "|---|" not in html
     assert "&lt;b&gt;raw&lt;/b&gt;" in html
+
+
+def error(**fields: Any) -> dict[str, Any]:
+    """An error line as `Gate._record` writes it for a call the gate refused or that failed."""
+    return {
+        "kind": "error",
+        "agent": "claude",
+        "run_id": "run-1",
+        "at": AT,
+        "tool": "run_query",
+        "question": "flights a year",
+        "sql": "DELETE FROM flights",
+        "error": "refused: only a SELECT is allowed, not DELETE",
+        **fields,
+    }
+
+
+def unanswered(**fields: Any) -> dict[str, Any]:
+    """An `asked` line as `Gate._record` writes it before the wait, left without its `ask` line
+    when no reply came."""
+    question = {key: value for key, value in ask().items() if key != "reply"}
+    return {**question, "kind": "asked", **fields}
+
+
+def test_a_refused_or_failed_call_and_an_unanswered_question_each_show_as_a_step() -> None:
+    failed = error(tool="answer", text="12", error="the query failed:\nno warehouse")
+    page = reviewer_view([unanswered(), error(), failed, ask(), answer()], GLOSSARY)
+
+    question = escape("Which months do you mean by this summer?")
+    assert f"Asked “{question}”; no reply came" in page
+    assert "Tried a query the gate refused: only a SELECT is allowed, not DELETE" in page
+    assert "Tried an answer that failed" in page
+    assert "no warehouse" in page
+    assert step_summary(unanswered(), GLOSSARY, "Claude") == (
+        f"Asked you “{question}”; no reply came"
+    )

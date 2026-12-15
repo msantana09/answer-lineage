@@ -454,6 +454,8 @@ def _together(steps: Sequence[Line], glossary: Glossary, agent: str) -> str:
                     "lookup": f"looked up {n} things",
                     "query": f"ran {n} queries",
                     "replaced": f"wrote {n} answers it later replaced",
+                    "error": f"tried {n} calls the gate refused or that failed",
+                    "asked": f"asked {n} questions no reply came to",
                 }.get(kind, said[kind])
             )
     text = " · ".join(phrases)
@@ -767,10 +769,15 @@ class Ui:
     # A run
 
     def _run(self, submission: Submission) -> _Run:
-        lines = self.gate.run_lines(submission.run_id)
         asked = next(
             (q for q in self.gate.questions.waiting() if q.run_id == submission.run_id), None
         )
+        # The question still waiting shows with its reply box, not as a step with no reply.
+        lines = [
+            line
+            for line in self.gate.run_lines(submission.run_id)
+            if asked is None or line["kind"] != "asked" or line["question_id"] != asked.id
+        ]
         return _Run(
             submission,
             lines,
