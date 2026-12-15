@@ -145,6 +145,15 @@ class WrittenNumber:
         candidates = (value, value * 100) if self.percent else (value,)
         return any(_rounds_to(candidate, self.number, self.shown) for candidate in candidates)
 
+    def shows_all_of(self, value: Decimal) -> bool:
+        """Whether this number states `value` with every digit it has after the point: `15.5`
+        and `15.50` do, `15` states 15.5 only as a rounding."""
+        candidates = (value, value * 100) if self.percent else (value,)
+        return any(
+            _rounds_to(candidate, self.number, self.shown) and _places(candidate) <= self.shown
+            for candidate in candidates
+        )
+
 
 def written_numbers(text: str) -> list[WrittenNumber]:
     """The numbers a text writes, in order, years, calendar dates and clock times left out."""
@@ -180,19 +189,37 @@ def _number_matches(text: str) -> Iterator[re.Match[str]]:
 _DECIMAL_TEXT = re.compile(r"-?\d+(?:\.\d+)?")
 
 
+def stating_columns(
+    written: WrittenNumber, rows: Sequence[Mapping[str, Any]], every_digit: bool = False
+) -> set[str]:
+    """The columns of `rows`, read back from their JSON line, holding a value `written` states in
+    some row: the columns a matched number comes from. With `every_digit`, only a value it states
+    with every digit the value has after the point (`WrittenNumber.shows_all_of`)."""
+    return {
+        column
+        for row in rows
+        for column, value in row.items()
+        if (number := _number(value, as_text=True)) is not None
+        and (written.shows_all_of(number) if every_digit else written.states(number))
+    }
+
+
 def _numbers_in_row(row: Mapping[str, Any], as_text: bool = False) -> list[Decimal]:
     """The numeric values of a result row; a decimal comes back from the warehouse as Decimal.
     With `as_text`, a row read back from its JSON line, where a decimal is written as its digits,
     a value that is only digits counts too."""
-    numbers = []
-    for value in row.values():
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, int | float | Decimal):
-            numbers.append(Decimal(str(value)))
-        elif as_text and isinstance(value, str) and _DECIMAL_TEXT.fullmatch(value):
-            numbers.append(Decimal(value))
-    return numbers
+    return [number for value in row.values() if (number := _number(value, as_text)) is not None]
+
+
+def _number(value: object, as_text: bool) -> Decimal | None:
+    """A result value as a number, None when it is not one (see `_numbers_in_row`)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float | Decimal):
+        return Decimal(str(value))
+    if as_text and isinstance(value, str) and _DECIMAL_TEXT.fullmatch(value):
+        return Decimal(value)
+    return None
 
 
 def _plain_numbers(text: str) -> set[Decimal]:
@@ -212,6 +239,11 @@ def _shown_places(written: str) -> int:
     """How many digits the text shows after the point."""
     _, point, fraction = written.partition(".")
     return len(fraction) if point else 0
+
+
+def _places(value: Decimal) -> int:
+    """How many digits a value has after the point, trailing zeros left out."""
+    return max(0, -int(value.normalize().as_tuple().exponent))
 
 
 def _rounds_to(value: Decimal, number: Decimal, places: int) -> bool:

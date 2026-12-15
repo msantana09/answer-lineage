@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable, Sequence
 from html import escape
 from pathlib import Path
@@ -243,31 +244,150 @@ WORST_DELAYS = (
 )
 
 
-def test_figures_no_certified_measure_covers_get_a_row_and_a_count_before_the_certified() -> None:
-    profile = load_ledger(ROOT / "ledger" / "flights.jsonl").profile()
-    question = "Which airline had the worst delays out of Chicago last winter?"
-    comparison = compare(WORST_DELAYS, SCHEMA, profile, GLOSSARY, None, (), (), question)
-    line = answer(
-        question=question,
-        sql=WORST_DELAYS,
-        measure=None,
-        based_on=[],
-        comparison=comparison.model_dump(mode="json"),
+WORST_DELAYS_COMPARISON = compare(
+    WORST_DELAYS,
+    SCHEMA,
+    load_ledger(ROOT / "ledger" / "flights.jsonl").profile(),
+    GLOSSARY,
+    None,
+    (),
+    (),
+    "Which airline had the worst delays out of Chicago last winter?",
+)
+# The answer quotes pct_late_arr, avg_arr_delay and avg_dep_delay, none certified, and
+# pct_cancelled, certified; it never quotes pct_late_dep. A decimal is stored as its digits.
+WORST_DELAYS_TEXT = (
+    "Spirit (NK) had the worst delays: 42.6% arrived late, the average arrival delay was 29.6 "
+    "minutes and the average departure delay 38.5 minutes. It also cancelled 6.6% of its 1,301 "
+    "flights."
+)
+WORST_DELAYS_ROWS = [
+    {
+        "airline": "NK",
+        "flights": 1301,
+        "avg_dep_delay": "38.5",
+        "avg_arr_delay": 29.6,
+        "pct_late_arr": 42.6,
+        "pct_late_dep": 44.9,
+        "pct_cancelled": 6.6,
+    },
+    {
+        "airline": "AA",
+        "flights": 34590,
+        "avg_dep_delay": "26.0",
+        "avg_arr_delay": 22.0,
+        "pct_late_arr": 34.7,
+        "pct_late_dep": 32.3,
+        "pct_cancelled": 2.9,
+    },
+]
+
+
+def worst_delays(**fields: Any) -> dict[str, Any]:
+    """Run 20261215T180126Z-ui.ba37c1f37152's final query, answered with WORST_DELAYS_TEXT."""
+    prose = [
+        {"written": written, "matched": True, "also_in": []}
+        for written in ("42.6%", "29.6", "38.5", "6.6%", "1,301")
+    ]
+    return answer(
+        **{
+            "question": "Which airline had the worst delays out of Chicago last winter?",
+            "sql": WORST_DELAYS,
+            "text": WORST_DELAYS_TEXT,
+            "measure": None,
+            "based_on": [],
+            "answer": envelope(WORST_DELAYS_ROWS),
+            "prose": prose,
+            "comparison": WORST_DELAYS_COMPARISON.model_dump(mode="json"),
+            **fields,
+        }
     )
 
-    asker = asker_view([line], GLOSSARY)
-    reviewer = reviewer_view([line], GLOSSARY)
 
-    assert asker.index("Not certified: 4 figures</button>") < asker.index(
+def test_the_not_certified_tag_counts_the_figures_the_answer_quotes_and_the_table_lists_all() -> (
+    None
+):
+    asker = asker_view([worst_delays()], GLOSSARY)
+    reviewer = reviewer_view([worst_delays()], GLOSSARY)
+
+    assert asker.index("Not certified: 3 figures</button>") < asker.index(
         "Certified: Cancellation rate</button>"
     )
     assert "Claude&#x27;s own choices: 9</button>" in asker
     table = reviewer.split('<table class="data">')[1].split("</table>")[0]
-    figure = next(row for row in table.split("<tr>") if "Figure (avg_dep_delay)" in row)
-    assert "<td>No certified measure</td>" in figure
-    assert escape(NO_CERTIFIED_MEASURE) in figure
-    assert "<td>Claude's choice</td>" in figure
+    for column in ("avg_dep_delay", "pct_late_dep"):
+        figure = next(row for row in table.split("<tr>") if f"Figure ({column})" in row)
+        assert "<td>No certified measure</td>" in figure
+        assert escape(NO_CERTIFIED_MEASURE) in figure
+        assert "<td>Claude's choice</td>" in figure
     assert "Figure (flights)" not in table
+
+
+def test_a_number_from_a_figure_no_certified_measure_covers_is_marked_and_opens_its_sql() -> None:
+    sql = {rate.column: rate.sql for rate in WORST_DELAYS_COMPARISON.rates} | {
+        a.column: a.sql for a in WORST_DELAYS_COMPARISON.assumptions if a.part == "figure"
+    }
+    asker = asker_view([worst_delays()], GLOSSARY)
+    reviewer = reviewer_view([worst_delays()], GLOSSARY)
+
+    for page in (asker, reviewer):
+        assert re.findall(r'class="n u" data-num="(\d+)"', page) == ["0", "1", "2"]
+        assert re.findall(r'class="n" data-num="(\d+)"', page) == ["3", "4"]
+    for index, column in enumerate(("pct_late_arr", "avg_arr_delay", "avg_dep_delay")):
+        row = asker.split(f'<tr id="num-{index}">')[1].split("</tr>")[0]
+        assert "Not certified" in row
+        assert escape(f"{sql[column]} AS {column}") in row
+    assert "Not certified" not in asker.split('<tr id="num-3">')[1].split("</tr>")[0]
+    numbers = reviewer.split('<div id="sec-nums">')[1].split("</section>")[0]
+    for written, column in (("42.6%", "pct_late_arr"), ("38.5", "avg_dep_delay")):
+        shown = next(line for line in numbers.split("<li>") if f"AS {column}" in line)
+        assert written in shown
+
+
+def test_a_whole_number_that_only_rounds_a_figure_s_value_is_not_marked() -> None:
+    # "15 or more minutes late" is the definition of late, and only rounds a 15.5-minute delay.
+    rows = [{**WORST_DELAYS_ROWS[0], "avg_dep_delay": "15.5"}]
+    text = "Spirit: 42.6% arrived 15 or more minutes late."
+    prose = [{"written": written, "matched": True, "also_in": []} for written in ("42.6%", "15")]
+
+    asker = asker_view([worst_delays(text=text, prose=prose, answer=envelope(rows))], GLOSSARY)
+
+    assert re.findall(r'class="n u" data-num="(\d+)"', asker) == ["0"]
+    assert re.findall(r'class="n" data-num="(\d+)"', asker) == ["1"]
+
+
+def test_a_figure_computed_inside_a_cte_is_counted_though_no_number_can_be_marked() -> None:
+    sql = (
+        "WITH t AS (SELECT Marketing_Airline_Network AS brand, AVG(ArrDelay) AS avg_arr "
+        "FROM flights GROUP BY Marketing_Airline_Network) "
+        "SELECT brand, ROUND(avg_arr, 1) AS arr FROM t"
+    )
+    profile = load_ledger(ROOT / "ledger" / "flights.jsonl").profile()
+    comparison = compare(sql, SCHEMA, profile, GLOSSARY, None, (), (), "Average arrival delay?")
+    line = answer(
+        question="Average arrival delay?",
+        sql=sql,
+        text="Spirit averaged 29.6 minutes.",
+        measure=None,
+        based_on=[],
+        answer=envelope([{"brand": "NK", "arr": 29.6}]),
+        prose=[{"written": "29.6", "matched": True, "also_in": []}],
+        comparison=comparison.model_dump(mode="json"),
+    )
+
+    asker = asker_view([line], GLOSSARY)
+
+    assert "Not certified: 1 figure</button>" in asker
+    assert 'class="n u"' not in asker
+
+
+def test_an_answer_whose_numbers_cannot_be_lined_up_counts_every_figure_not_certified() -> None:
+    older = worst_delays(prose=[])
+
+    asker = asker_view([older], GLOSSARY)
+
+    assert "Not certified: 4 figures</button>" in asker
+    assert 'class="n u"' not in asker
 
 
 def test_the_header_counts_flags_and_numbers_not_in_the_result_apart() -> None:
@@ -388,7 +508,7 @@ def test_the_answer_shows_its_formatting_with_each_number_still_marked() -> None
         {"written": "690,100", "matched": True, "also_in": []},
     ]
 
-    html = answer_text_html(text, prose)
+    html = answer_text_html(answer(text=text, prose=prose))
 
     assert '<p><strong>About <button type="button" class="n" data-num="0"' in html
     assert '<li>June: <span class="d">70.2%</span></li>' in html

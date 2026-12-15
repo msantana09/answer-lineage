@@ -1,8 +1,9 @@
 """The asker view and the reviewer page of one run, written from the gate's receipt log.
 
 The asker view holds the question and the agent's answer, each written number marked:
-highlighted when it is in the final query's result, dotted when not. Under the answer come the
-line that says what was checked, the tags, what the answer rests on, and the numbers.
+highlighted when it is in the final query's result, dotted when not, and with a ° when it comes
+from a figure no certified measure covers. Under the answer come the line that says what was
+checked, the tags, what the answer rests on, and the numbers.
 
 The reviewer page judges the same answer. It shows the count of flags and the count of numbers
 not in the result, apart, and every question the agent asked. Its table sets what was asked
@@ -28,8 +29,10 @@ from urllib.parse import quote
 from answer_lineage.glossary import Calculation, Glossary, Measure
 from answer_lineage.parts import (
     STATUS_WORDS,
+    Uncertified,
     answer_text_html,
     check_line,
+    figure_sql,
     glossary_terms,
     measure_checks,
     numbers_html,
@@ -42,6 +45,7 @@ from answer_lineage.parts import (
     steps_html,
     tags_html,
     time_html,
+    uncertified_numbers,
 )
 from answer_lineage.prose import NOTED
 
@@ -131,12 +135,12 @@ def asker_view(lines: Sequence[Line], glossary: Glossary) -> str:
     body = (
         f'<div class="me">{escape(answer["question"])}</div>'
         f'<div class="bot"><div class="from">{escape(agent)}</div>{lead}'
-        f"{answer_text_html(answer['text'], prose)}{check_line(prose, agent)}"
+        f"{answer_text_html(answer)}{check_line(prose, agent)}"
         f"{tags_html(answer, lines, agent)}</div>"
         '<section class="card" id="sec-rests"><h2>What this answer rests on</h2>'
         f"{rests_html(answer, lines, glossary, agent)}</section>"
         '<section class="card" id="sec-nums"><h2>The numbers</h2>'
-        f"{numbers_html(prose, agent)}</section>"
+        f"{numbers_html(answer, agent)}</section>"
     )
     return _page(answer["question"], top, body)
 
@@ -388,7 +392,9 @@ def _flag(flag: str, asks: Sequence[Line]) -> str:
 
 
 def _answer(answer: Line, agent: str, declined: bool) -> str:
-    """The agent's text with its numbers marked, what code did not check, and the number check."""
+    """The agent's text with its numbers marked, what code did not check, and the number check:
+    the numbers not in the result, those noted, and each figure no certified measure covers that
+    a number comes from, with its SQL and those numbers."""
     name = escape(agent)
     lead = (
         f'<p class="lead">{name} declined: it says the data cannot answer the question.</p>'
@@ -401,9 +407,19 @@ def _answer(answer: Line, agent: str, declined: bool) -> str:
     check = _kv("Numbers not in the result", _grouped(missing) or "None")
     if noted:
         check += _kv("Noted", _grouped(noted))
+    quoted: dict[Uncertified, list[str]] = {}
+    for index, figures in (uncertified_numbers(answer) or {}).items():
+        for figure in figures:
+            quoted.setdefault(figure, []).append(prose[index]["written"])
+    if quoted:
+        items = "".join(
+            f"<li>{figure_sql(figure)}: {escape(', '.join(dict.fromkeys(written)))}</li>"
+            for figure, written in quoted.items()
+        )
+        check += _kv("Not certified", f'<ul class="own">{items}</ul>')
     return _card(
         f"{name}'s text" if declined else f"{name}'s answer",
-        f"{lead}{answer_text_html(answer['text'], prose)}"
+        f"{lead}{answer_text_html(answer)}"
         '<div class="box"><b>Not checked by code: the wording and the verdict.</b> In this text, '
         "code checked only the numbers, against the final query's result.</div>"
         f'<div id="sec-nums">{check}</div>',

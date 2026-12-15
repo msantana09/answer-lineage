@@ -474,7 +474,7 @@ def _answer(run: _Run, final: Line) -> str:
     )
     coverage = f'<p class="note">{COVERAGE}</p>' if declined else ""
     body = (
-        f"{lead}{answer_text_html(final['text'], final['prose'])}"
+        f"{lead}{answer_text_html(final)}"
         f"{check_line(final['prose'], agent)}{coverage}"
         f"{tags_html(final, run.lines, agent)}"
         '<div class="acts"><button type="button" class="btn" data-go="top">Details</button>'
@@ -612,7 +612,7 @@ def _panel(run: _Run, glossary: Glossary) -> str:
     agent = run.agent
     if final is not None:
         rests = rests_html(final, run.lines, glossary, agent)
-        numbers = numbers_html(final["prose"], agent)
+        numbers = numbers_html(final, agent)
     else:
         none = (
             "No answer: the question did not finish."

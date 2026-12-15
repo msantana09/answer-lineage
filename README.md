@@ -26,7 +26,9 @@ come from the gate's reading of the final query, not from Claude:
   differs from the certified measure, and nobody asked for it; reading "Denver" as the airport
   code `DEN` is Claude's call too.
 
-Highlighted numbers were found in the final query's result; a dotted one was not.
+Highlighted numbers were found in the final query's result; a dotted one was not. A highlighted
+number with a ° comes from a figure no certified measure covers, such as an average delay, and
+opens to that figure's SQL; a **Not certified** tag counts the figures the answer quotes.
 
 ## How it works
 

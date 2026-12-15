@@ -16,7 +16,7 @@ from typing import Any, Literal, NamedTuple
 
 from answer_lineage.compare import NO_CERTIFIED_MEASURE
 from answer_lineage.glossary import Glossary
-from answer_lineage.prose import number_spans
+from answer_lineage.prose import number_spans, stating_columns, written_numbers
 from answer_lineage.receipt import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 
 Line = Mapping[str, Any]
@@ -106,22 +106,101 @@ _BULLET = re.compile(r"[-*•]\s+")
 _NUMBERED = re.compile(r"\d+[.)]\s+")
 
 
-def answer_text_html(text: str, prose: Sequence[Mapping[str, Any]]) -> str:
-    """The agent's text, its formatting rendered after escaping (paragraphs, line breaks, bullet
-    and numbered lists, bold, pipe tables; no HTML, links or images), with each written number
-    marked: one in the final query's result is a highlighted button with `data-num` set to its
-    index in `prose`, any other is dotted. When the numbers found in the text do not line up with
-    `prose` (a record written before a checker change), the text is shown unmarked."""
+class Uncertified(NamedTuple):
+    """A figure or rate of the final query that no certified measure covers, by its column."""
+
+    column: str
+    """Its alias in the select list, the name of its column in the result."""
+    sql: str
+
+
+def uncertified_numbers(answer: Line) -> dict[int, list[Uncertified]] | None:
+    """The written numbers of an answer line that come from a figure or rate no certified measure
+    covers, by their index in its `prose`, each with the figures it comes from; None when the
+    numbers found in its text do not line up with `prose` (a record written before a checker
+    change).
+
+    A number matched in the final query's result comes from every result column holding a value
+    it states, in any row, by the number check's own rule. It is marked when each of those
+    columns is the alias of a figure or rate flagged `NO_CERTIFIED_MEASURE`, and it writes every
+    digit of one of those values (`15` for 15.5 is a rounding, likely a number of the agent's
+    own, like the 15 minutes that make a flight late); a number that also states a value of any
+    other column (a certified rate, a count) is not, since it may be that one. A flagged figure
+    or rate that is not a result column (no alias, or computed inside a subquery or CTE) marks no
+    number."""
+    text, prose = answer["text"], answer["prose"]
+    if not _lined_up(text, prose):
+        return None
+    figures, _ = _uncertified_figures(answer)
+    rows = envelope_rows(answer["answer"])
+    marked: dict[int, list[Uncertified]] = {}
+    for index, (number, written) in enumerate(zip(prose, written_numbers(text), strict=True)):
+        if not number["matched"]:
+            continue
+        columns = {column.lower() for column in stating_columns(written, rows)}
+        exact = {column.lower() for column in stating_columns(written, rows, every_digit=True)}
+        if columns and exact and columns <= figures.keys():
+            marked[index] = [figure for key, figure in figures.items() if key in columns]
+    return marked
+
+
+def _uncertified_figures(answer: Line) -> tuple[dict[str, Uncertified], int]:
+    """The figures and rates of an answer's final query flagged `NO_CERTIFIED_MEASURE` that are
+    result columns, by lowercased column, and how many flagged ones are not."""
+    comparison = answer["comparison"]
+    rates = rates_of(comparison)
+    rows = envelope_rows(answer["answer"])
+    result_columns = {column.lower() for row in rows for column in row}
+    figures: dict[str, Uncertified] = {}
+    untied = 0
+    for assumption in comparison["assumptions"]:
+        if NO_CERTIFIED_MEASURE not in assumption["flags"]:
+            continue
+        index = rate_of(assumption)
+        if index is None:
+            column, sql = assumption.get("column"), assumption["sql"]
+        else:
+            column, sql = rates[index]["column"], rates[index]["sql"]
+        if column is None or column.lower() not in result_columns:
+            untied += 1
+        else:
+            figures.setdefault(column.lower(), Uncertified(column, sql))
+    return figures, untied
+
+
+def _lined_up(text: str, prose: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the numbers found in `text` are those `prose` records, in the same order."""
     spans = number_spans(text)
-    lined_up = len(spans) == len(prose) and all(
+    return len(spans) == len(prose) and all(
         text[start:end] == number["written"] and "\n" not in number["written"]
         for (start, end), number in zip(spans, prose, strict=True)
     )
+
+
+UNCERTIFIED_KEY = "° = not certified (tap for its SQL)"
+"""The line under an answer with a number from a figure no certified measure covers."""
+
+
+def answer_text_html(answer: Line) -> str:
+    """An answer line's text, its formatting rendered after escaping (paragraphs, line breaks,
+    bullet and numbered lists, bold, pipe tables; no HTML, links or images), with each written
+    number marked: one in the final query's result is a highlighted button with `data-num` set to
+    its index in `prose`, any other is dotted. A highlighted number that comes from a figure no
+    certified measure covers (`uncertified_numbers`) also carries a °, explained in a line under
+    the text. When the numbers found in the text do not line up with `prose`, the text is shown
+    unmarked."""
+    text, prose = answer["text"], answer["prose"]
+    uncertified = uncertified_numbers(answer)
     marks: dict[int, tuple[int, str]] = {}
-    if lined_up:
-        for index, ((start, end), number) in enumerate(zip(spans, prose, strict=True)):
+    if uncertified is not None:
+        for index, ((start, end), number) in enumerate(zip(number_spans(text), prose, strict=True)):
             written = escape(text[start:end])
-            if number["matched"]:
+            if index in uncertified:
+                mark = (
+                    f'<button type="button" class="n u" data-num="{index}" aria-label="{written}: '
+                    f'not certified; where this number came from">{written}</button>'
+                )
+            elif number["matched"]:
                 mark = (
                     f'<button type="button" class="n" data-num="{index}" '
                     f'aria-label="{written}: where this number came from">{written}</button>'
@@ -129,7 +208,8 @@ def answer_text_html(text: str, prose: Sequence[Mapping[str, Any]]) -> str:
             else:
                 mark = f'<span class="d">{written}</span>'
             marks[start] = (end, mark)
-    return f'<div class="say">{_Formatted(text, marks).html()}</div>'
+    key = f'<p class="note">{UNCERTIFIED_KEY}</p>' if uncertified else ""
+    return f'<div class="say">{_Formatted(text, marks).html()}</div>{key}'
 
 
 def _kind(line: str) -> str:
@@ -335,11 +415,18 @@ def measure_label(measure: str, turned: bool) -> str:
 
 def tags_html(answer: Line, lines: Sequence[Line], agent: str) -> str:
     """The tags under an answer, from its comparison: the count of figures and rates no certified
-    measure covers, each certified measure its rates are compared with, each reply its final
-    query rests on, the asker's question when it does, and the count of the agent's own choices.
-    Each opens the details panel at "What this answer rests on" (`data-go="rests"`)."""
+    measure covers that a number of the text comes from, plus those no number can be tied to (not
+    a result column; every one in the query when its numbers do not line up), each certified
+    measure its rates are compared with, each reply its final query rests on, the asker's
+    question when it does, and the count of the agent's own choices. Each opens the details panel
+    at "What this answer rests on" (`data-go="rests"`)."""
     comparison = answer["comparison"]
-    uncertified = sum(NO_CERTIFIED_MEASURE in a["flags"] for a in comparison["assumptions"])
+    marked = uncertified_numbers(answer)
+    if marked is None:
+        uncertified = sum(NO_CERTIFIED_MEASURE in a["flags"] for a in comparison["assumptions"])
+    else:
+        _, untied = _uncertified_figures(answer)
+        uncertified = untied + len({f for figures in marked.values() for f in figures})
     tags = [f"Not certified: {_count(uncertified, 'figure')}"] if uncertified else []
     tags += [
         f"Certified: {measure_label(check.measure, check.reversed)}"
@@ -449,13 +536,22 @@ def glossary_terms(columns: Sequence[str], glossary: Glossary) -> list[str]:
     return named
 
 
-def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
-    """The body of "The numbers": each written number as row `num-<index>`, saying whether it
-    matches the final query's result, and when it does not, where else it is found; then the
-    check line."""
+def numbers_html(answer: Line, agent: str) -> str:
+    """The body of "The numbers": each written number of an answer line as row `num-<index>`,
+    saying whether it matches the final query's result, and when it does not, where else it is
+    found; one from a figure no certified measure covers says so, with that figure's SQL. Then
+    the check line."""
+    prose = answer["prose"]
+    uncertified = uncertified_numbers(answer) or {}
     rows = []
     for index, number in enumerate(prose):
-        if number["matched"]:
+        if index in uncertified:
+            found = (
+                '<span class="src q">Matches the final query\'s result</span>'
+                '<span class="warn">Not certified</span>'
+                + "".join(figure_sql(figure) for figure in uncertified[index])
+            )
+        elif number["matched"]:
             found = '<span class="src q">Matches the final query\'s result</span>'
         elif "earlier query" in number["also_in"]:
             # A line written before the gate recorded which query matched has no `earlier`.
@@ -479,6 +575,11 @@ def numbers_html(prose: Sequence[Mapping[str, Any]], agent: str) -> str:
         )
     table = f'<table class="nums"><tbody>{"".join(rows)}</tbody></table>' if rows else ""
     return table + check_line(prose, agent)
+
+
+def figure_sql(figure: Uncertified) -> str:
+    """A figure no certified measure covers as its select-list SQL, `<sql> AS <column>`."""
+    return f"<code>{escape(figure.sql)} AS {escape(figure.column)}</code>"
 
 
 def _earlier_query(query: Mapping[str, Any]) -> str:

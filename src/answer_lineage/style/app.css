@@ -165,6 +165,7 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
   padding:10px 14px;font-size:15px;min-height:44px;text-align:left}
 .n{background:var(--num);border:0;border-radius:3px;padding:0 2px;font:inherit;cursor:pointer}
 .n:hover{background:var(--num-hover)}
+.n.u::after{content:"°";color:#7a5500;font-weight:700;margin-left:1px}
 .d{border-bottom:1.5px dotted var(--dot-line)}
 .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
 .tag{background:var(--chip);border:1px solid transparent;border-radius:6px;padding:5px 9px;
@@ -217,6 +218,7 @@ pre{margin:0;font:12px/1.5 var(--mono);background:var(--surface);border:1px soli
 .nums td:first-child{font-weight:600;padding-right:12px;font-variant-numeric:tabular-nums;width:38%}
 .nums td:last-child{color:var(--ink2)}
 .nums tr.hit td{background:var(--chip)}
+.nums td code{display:block;margin-top:6px;color:var(--ink)}
 .src{display:inline-block;font-size:12px;border-radius:4px;padding:1px 6px}
 .src.q{background:var(--num);color:var(--acc-ink)}
 .src.w{background:var(--chip);color:#4b515c}
