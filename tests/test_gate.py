@@ -1207,6 +1207,29 @@ async def test_a_reply_sent_from_the_run_page_reaches_the_agent_waiting_on_it(tm
 
 
 @pytest.mark.anyio
+async def test_a_second_question_still_waiting_is_not_shown_as_unanswered(tmp_path: Path):
+    which = {"question": "Which airport?", "options": ["DEN", "LGA"]}
+    async with (
+        serving(RecordingEngine(), tmp_path) as url,
+        browser(url) as http,
+        asker(url) as runner,
+    ):
+        run_id = run_of(await http.post("/runs", data={"question": E1}))
+        await runner.post("/runner/claim", json={"agent": "claude"})
+        async with agent(url, CLAUDE, run_id=run_id) as client, anyio.create_task_group() as tasks:
+            tasks.start_soon(client.call_tool, "ask", SUMMER)
+            tasks.start_soon(client.call_tool, "ask", which)
+            waiting: list[dict[str, Any]] = []
+            with anyio.fail_after(10):
+                while len(waiting := (await runner.get("/questions")).json()) < 2:
+                    await anyio.sleep(0.01)
+            page = (await http.get(f"/runs/{run_id}")).text
+            for question in waiting:
+                await runner.post(f"/questions/{question['id']}", json={"option": 1})
+            assert "no reply came" not in page
+
+
+@pytest.mark.anyio
 async def test_a_run_stopped_while_its_agent_waits_shows_failed_with_no_reply_to_send(
     tmp_path: Path,
 ):

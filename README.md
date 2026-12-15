@@ -64,11 +64,14 @@ glossary, the ledger and the question file describe those 21 months.
 
 ## Beyond the flights data
 
-The gate's checks name no table or column of the flights data. The schema, the glossary, the
-ledger and the example questions are data files. Pointing the gate at another domain means writing
-those files, changing the file names the gate loads, and rewording the browser page. The statement
-check, the log, the questions to the asker, the number check and the two views carry over as they
-are.
+The gate's checks take the tables, columns and measures from the schema, the glossary and the
+ledger, which are data files, as are the example questions; they name no table or column of the
+flights data. Pointing the gate at another domain means writing those files, changing the file
+names the gate loads, and rewording what speaks of flights: the browser page, a few labels in the
+two views and the comparison's notes ("Which flights"), the examples in the tools' descriptions,
+and the word "flights" the comparison accepts in a reply such as "leave cancelled flights out". The
+statement check, the log, the questions to the asker, the number check and the two views' structure
+carry over.
 
 This is a simplified example, though. A certified measure here is a share of one table's rows over
 a date period: the rows meeting a condition over the rows counted (on-time flights over scheduled

@@ -639,15 +639,18 @@ class Gate:
         return json.dumps(line, ensure_ascii=False, default=json_text) + "\n"
 
     def run_lines(self, run_id: str) -> list[dict[str, Any]]:
-        """The receipt log's lines for one run, in the order they were written, less each `asked`
-        line whose question got its reply: the `ask` line records it whole."""
+        """The receipt log's lines for one run, in the order they were written. An `asked` line is
+        kept only for a question that got no reply and waits no longer: one that got its reply is
+        recorded whole by its `ask` line, and one still waiting may yet get it."""
+        # Waiting first: a question replied to after this has its `ask` line written by the read.
+        waiting = {question.id for question in self.questions.waiting()}
         if not self.receipt_log.exists():
             return []
         with self.receipt_log.open(encoding="utf-8") as log:
             lines = [line for text in log if (line := json.loads(text)).get("run_id") == run_id]
-        replied = {line["question_id"] for line in lines if line["kind"] == "ask"}
+        settled = waiting | {line["question_id"] for line in lines if line["kind"] == "ask"}
         return [
-            line for line in lines if line["kind"] != "asked" or line["question_id"] not in replied
+            line for line in lines if line["kind"] != "asked" or line["question_id"] not in settled
         ]
 
     def _checked(self, sql: str) -> exp.Query:
