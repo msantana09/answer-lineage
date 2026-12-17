@@ -116,74 +116,12 @@ the conditions does not matter, and neither does scaling to a percentage.
 
 ## The rules in detail
 
-The rules live in [compare.py](../src/answer_lineage/compare.py), and
+The full rules are written at the top of the code that applies them:
+[compare.py](../src/answer_lineage/compare.py) for the tags, rates, groupings and dates, and
+[prose.py](../src/answer_lineage/prose.py) for the check on the numbers in the written answer.
 [test_compare.py](../tests/test_compare.py) holds the cases, including the three queries above.
 
-### Tags
-
-Each part of the final query gets one tag:
-
-- **Certified:** it matches the certified calculation, condition for condition.
-- **You said:** the asker's reply confirms it, or it is a date the question names.
-- **You said, not confirmed:** the agent cites a reply, but the code cannot find the part's values
-  in it. This is flagged.
-- **Agent's choice:** nothing certified or said backs it.
-
-A difference from the certified calculation is flagged. If the asker's reply asked for that
-difference, it is noted instead.
-
-### Rates
-
-- Every rate in the query is compared on its own. It is compared with the measure the agent names,
-  or with the certified measure it counts.
-- A rate can also count the reverse of a certified measure. A share of late flights, among flights
-  that were not cancelled or diverted, is compared with the On-time rate turned around. Dividing by
-  fewer flights than the certified rate does is still flagged.
-- A rate can be an average of 1s and 0s, or a count divided by a count. Rounding, casts, scaling
-  by a number and `NULLIF(COUNT(*), 0)` do not change how it is read.
-- A condition in `WHERE` narrows the flights on top and underneath alike. That is why Query 3
-  matches on top and differs underneath.
-- A `WHERE` condition the definition does not have, such as a single airport, is flagged as
-  narrowing the flights underneath, or noted if the asker's reply asked for it. Conditions on the
-  measure's date columns are the period and are not flagged as a difference.
-
-### Other figures
-
-- Any other figure the query computes or sorts by, such as an average delay, is flagged as the
-  agent's choice, because no certified measure covers it.
-- The first and last date a query covers are not figures. Neither is a text label, such as
-  `MAX(OriginCityName)`, which names an airport's city.
-- A plain count of rows is not a figure. Neither is the sum of a column that the ledger (the file of
-  facts measured about each column) shows holds 1 on every row. `SUM(Flights)` is read that way
-  once the ledger records `Flights` so. The ledger in this repo was measured before the loader
-  recorded that, so with it `SUM(Flights)` is flagged as a figure.
-
-### Filters and groupings
-
-- Conditions in `WHERE` and `HAVING` are both listed as filters. `HAVING` drops whole groups, not
-  rows inside a rate, so it is never compared with what a rate divides by.
-- A breakdown the asker picked is confirmed when their reply names the glossary term for the column
-  grouped by. "The brand on the ticket" names the term Brand, which is the column
-  `Marketing_Airline_Network`.
-- `GROUP BY 1` is read as the first column selected. A renamed column is read as the column it
-  stands for.
-
-### Dates
-
-- A date the agent ties to a reply is confirmed when the reply holds it, as a date or as a month's
-  name.
-- A date with no reply behind it is the asker's when their question names it: "March 2025" covers
-  `Year = 2025 AND Month = 3`.
-- A range open on one side is not credited to the question, since `FlightDate >= '2025-03-01'`
-  lets in every later month.
-
-### The number check
-
-A separate check reads the agent's written answer, also in plain code:
-
-- It flags every number that is not in the final query's result. Years, dates and clock times are
-  left out.
-- A number is noted, not flagged, when it comes from the certified measure's definition, from the
-  final query (the 15 of "less than 15 minutes") or from a figure an earlier query of the run
-  computed.
-- It does not check the wording or the conclusion.
+One rule does not apply with the files in this repo. The code reads `SUM(Flights)` as a count of
+flights only when the ledger, the file of facts measured about each column, records that `Flights`
+is 1 on every row. This ledger was measured before the loader recorded that, so `SUM(Flights)` is
+flagged as a figure no certified measure covers.
