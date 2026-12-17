@@ -15,6 +15,39 @@ person asking said, and which the agent chose on its own.
 > agent asking what it meant, the answer and its tags, and the reviewer's view, with a diagram of
 > where the gate checks each call.
 
+## How the check works without a model
+
+A certified definition is stored as SQL, and the agent's answer is SQL too. Checking one against
+the other means comparing two lists of conditions. Ordinary code does that, with no model. A model
+is needed to turn a question into a query, but not to read the query once it exists.
+
+Take the certified On-time rate. It counts a flight as on time when three conditions hold, then
+divides by every scheduled flight:
+
+- `ArrDel15 = 0`: it arrived less than 15 minutes late.
+- `Cancelled = 0`: it was not cancelled.
+- `Diverted = 0`: it was not diverted to another airport.
+
+Someone asks, "What was the on-time rate this summer?" Here are three queries an agent could
+write. Each is valid SQL that returns a rate, but only the first is the certified one:
+
+| Certified definition | Query 1:<br>matches | Query 2:<br>uses departure delay | Query 3: removes cancelled and diverted flights first |
+|---|---|---|---|
+| `ArrDel15 = 0` | Same | **Missing** | Same |
+| `Cancelled = 0` | Same | Same | Same |
+| `Diverted = 0` | Same | Same | Same |
+| No other condition | Same | **Added:** `DepDel15 = 0`, left less than 15 minutes late | Same |
+| Divided by every scheduled flight | Same | Same | **Fewer:** only flights not cancelled or diverted |
+| What the gate flags | Nothing | "Leaves out ArrDel15 = 0, which On-time rate counts on top."<br>"Adds DepDel15 = 0, which On-time rate does not count on top." | "Adds Cancelled = 0, which On-time rate does not count underneath."<br>"Adds Diverted = 0, which On-time rate does not count underneath." |
+
+"On top" is the flights counted as on time; "underneath" is the flights they are divided by. Query
+3 divides by fewer flights, so its rate comes out higher, and nothing in the number shows it.
+
+The check has limits. It compares shares of one table's rows, not totals divided by totals. It
+lists a join for a person to review and does not certify it. It cannot tell whether the measure was
+the right one for the question. The queries, diagrams, limits and detailed rules are in
+[docs/how-the-check-works.md](docs/how-the-check-works.md).
+
 ## What the asker sees
 
 ![An answer to "Which airline had the worst delays out of Chicago last winter?" with its tags](docs/answer.jpg)
@@ -82,22 +115,13 @@ else is outside the project.
   [Pages](https://learn.microsoft.com/en-us/azure/databricks/uc-semantics/pages) for business terms.
 - **The statement check** parses each query before it runs and refuses anything that is not one
   read query over the tables it serves.
-- **The comparison** reads the final query's assumptions from the parsed query, never from its
-  text and never by a model, and tags each one certified, "you said" (confirmed against the
-  asker's reply, or a date the question names) or the agent's choice. A breakdown the asker
-  picked is confirmed when their reply names the glossary term for the column grouped by ("the
-  brand on the ticket"); `GROUP BY 1` and a renamed column are read as the column they stand
-  for. A difference from the certified calculation is flagged. Every rate in the query is
-  compared on its own: with the
-  measure the agent names, or the certified measure it counts, or counts the reverse of (a late
-  share against the on-time rate). Any other figure the query computes or orders by, such as an
-  average delay, is flagged as the agent's choice: no certified measure covers it. The first and
-  last date a query covers are no figure, nor is a text label (`MAX(OriginCityName)`), nor a sum of a column the ledger measures as
-  1 on every row (`SUM(Flights)` counts flights). HAVING conditions are listed with the filters.
+- **The comparison** splits the final query into parts and tags each one certified, "you said" or
+  the agent's choice. Code does this, never a model, and it flags a difference from the certified
+  calculation unless the asker asked for it. [How the check works](docs/how-the-check-works.md)
+  has the rules.
 - **The number check** flags every number in the agent's written answer that is not in the final
-  query's result, leaving out years, dates and clock times. One taken from the certified measure's
-  definition, the final query (the 15 of "less than 15 minutes") or a figure an earlier query of
-  the run computed is noted instead.
+  query's result. [A few kinds of number](docs/how-the-check-works.md#the-number-check) are left
+  out or only noted.
 - **Two views** come from the gate's log: the asker's (the answer and what it assumes) and the
   reviewer's (the same, plus the flags, the final query and every search, question and query the
   agent made, including the ones the gate refused and the questions that got no reply).
@@ -258,7 +282,7 @@ PYTHONPATH=src uv run python -m answer_lineage.report questions/flights.json run
 | `questions/` | The question files the runs take (fields below) |
 | `gate.json` | How Claude Code reaches the gate, with its tools only |
 | `codex.toml` | How Codex reaches the gate, with its tools only |
-| `docs/` | The walkthrough of one run and the screenshots |
+| `docs/` | How the check works, the walkthrough of one run, and their diagrams and screenshots |
 | `.env.template` | The settings the gate and the launchers read |
 
 A question file holds per question its `id`, `level`, `question`, `intended_meaning` (what its

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430" role="img" aria-labelledby="title">
+  <title id="title">A model understands the question, picks a measure and writes the SQL. Plain code then splits the SQL into parts, compares them with the certified definition and tags each part.</title>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 14px; fill: #51636d }
+    .name { font-size: 16px; font-weight: 600; fill: #13232b }
+    .middle { text-anchor: middle }
+    .line { stroke: #51636d; stroke-width: 1.6; fill: none; marker-end: url(#arrow) }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#51636d"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="919" height="429" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+
+  <rect x="14" y="14" width="892" height="112" rx="10" fill="#ffeed9"/>
+  <text x="30" y="66" class="name">A model</text>
+  <text x="30" y="87">uses judgment</text>
+  <g fill="#ffffff" stroke="#a35200" stroke-width="1.5">
+    <rect x="160" y="36" width="216" height="68" rx="7"/>
+    <rect x="418" y="36" width="216" height="68" rx="7"/>
+    <rect x="676" y="36" width="216" height="68" rx="7"/>
+  </g>
+  <text x="268" y="66" class="name middle">Understands the question</text>
+  <text x="268" y="88" class="middle">and asks if it is unclear</text>
+  <text x="526" y="66" class="name middle">Picks a measure</text>
+  <text x="526" y="88" class="middle">such as On-time rate</text>
+  <text x="784" y="66" class="name middle">Writes the SQL</text>
+  <text x="784" y="88" class="middle">one final query</text>
+
+  <rect x="14" y="190" width="892" height="112" rx="10" fill="#e0f2ef"/>
+  <text x="30" y="242" class="name">Plain code</text>
+  <text x="30" y="263">follows fixed rules</text>
+  <g fill="#ffffff" stroke="#0f766e" stroke-width="1.5">
+    <rect x="160" y="212" width="216" height="68" rx="7"/>
+    <rect x="418" y="212" width="216" height="68" rx="7" stroke-width="2.6"/>
+    <rect x="676" y="212" width="216" height="68" rx="7"/>
+  </g>
+  <text x="268" y="242" class="name middle">Splits the SQL into parts</text>
+  <text x="268" y="264" class="middle">using SQL's own grammar</text>
+  <text x="526" y="242" class="name middle">Compares the parts</text>
+  <text x="526" y="264" class="middle">same, missing or added</text>
+  <text x="784" y="242" class="name middle">Tags each part</text>
+  <text x="784" y="264" class="middle">certified, or says what differs</text>
+
+  <rect x="418" y="350" width="216" height="64" rx="7" fill="#ffffff" stroke="#51636d" stroke-width="1.5"/>
+  <text x="526" y="378" class="name middle">Certified definition</text>
+  <text x="526" y="400" class="middle">signed off once by a person</text>
+
+  <path class="line" d="M376 70H416"/>
+  <path class="line" d="M634 70H674"/>
+  <path class="line" d="M376 246H416"/>
+  <path class="line" d="M634 246H674"/>
+  <path class="line" d="M784 104V160H268V210"/>
+  <path class="line" d="M526 350V283"/>
+  <text x="526" y="151" class="middle">the SQL, and the measure and replies it says it used</text>
+  <text x="538" y="332">stored as SQL</text>
+</svg>

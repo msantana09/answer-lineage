@@ -3,6 +3,9 @@
 One question asked in the browser, followed from the asker's page to the reviewer's view. The
 question: "Which airline had the worst delays out of Chicago last winter?", answered by Claude.
 
+This page shows what happens on screen. [How the check works](how-the-check-works.md) explains why
+the tags can be trusted without a model checking them.
+
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"actorBkg": "#ffffff", "actorBorder": "#475569", "actorTextColor": "#0f172a", "actorLineColor": "#94a3b8", "signalColor": "#475569", "signalTextColor": "#0f172a", "noteBkgColor": "#0f766e", "noteBorderColor": "#0f766e", "noteTextColor": "#ffffff"}}}%%
 sequenceDiagram
